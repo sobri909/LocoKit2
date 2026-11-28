@@ -60,16 +60,52 @@ enum RawFixJumpCheck {
     /// The log line for a report. Carries no coordinates: each fix's timestamp, claimed horizontal
     /// accuracy, reported speed and course, and its age at delivery (delivered − timestamp) where the
     /// delivery time is known; then the distance and the implied speed.
+    ///
+    /// BIG-1044: a fix whose longitude is exactly 0 ends its description with `ZERO-LONGITUDE`, and one
+    /// whose latitude is exactly 0 with `ZERO-LATITUDE`. A word, not a value. BIG-1029's far points
+    /// all step toward longitude zero, which fits a delivered fix with a right latitude and a zero
+    /// longitude. The Kalman refuses only 0,0 and invalid coordinates, and the intake refuses neither
+    /// before this check, so a 0,0 fix reaches here too and carries both markers.
+    ///
+    /// A pair with a marked fix prints its distance and implied speed to one significant figure. One
+    /// end of such a pair sits on the equator or the prime meridian, so an exact distance would give
+    /// the other fix's latitude (or its longitude along its own latitude) to about 100 m: a coordinate
+    /// by another name. One figure still says how large the jump was. A pair with no marked fix prints
+    /// exactly what it did before.
     static func logLine(_ report: Report, previous: CLLocation, current: CLLocation,
                                previousDeliveredAt: Date?, currentDeliveredAt: Date) -> String {
-        let distance = report.distance >= 1000
-            ? String(format: "%.1f km", report.distance / 1000)
-            : String(format: "%.0f m", report.distance)
-        let speed = String(format: "%.0f m/s (%.0f km/h)", report.impliedSpeed, report.impliedSpeed * 3.6)
+        let distance: String
+        let speed: String
+        if hasZeroCoordinate(previous) || hasZeroCoordinate(current) {
+            distance = "about " + (report.distance >= 1000
+                ? String(format: "%.0f km", oneSignificantFigure(report.distance / 1000))
+                : String(format: "%.0f m", oneSignificantFigure(report.distance)))
+            speed = String(format: "about %.0f m/s (about %.0f km/h)", oneSignificantFigure(report.impliedSpeed),
+                           oneSignificantFigure(report.impliedSpeed * 3.6))
+        } else {
+            distance = report.distance >= 1000
+                ? String(format: "%.1f km", report.distance / 1000)
+                : String(format: "%.0f m", report.distance)
+            speed = String(format: "%.0f m/s (%.0f km/h)", report.impliedSpeed, report.impliedSpeed * 3.6)
+        }
         return "Implausible jump between accepted raws (BIG-1032): \(distance) in "
             + String(format: "%.1f s", report.interval) + ", implied \(speed); "
             + "prev " + describe(previous, deliveredAt: previousDeliveredAt) + "; "
             + "cur " + describe(current, deliveredAt: currentDeliveredAt)
+    }
+
+    /// BIG-1044: true when either part of the fix's coordinate is exactly zero (the markers in `logLine`).
+    /// `== 0` is also true of −0.0.
+    static func hasZeroCoordinate(_ location: CLLocation) -> Bool {
+        location.coordinate.latitude == 0 || location.coordinate.longitude == 0
+    }
+
+    /// `value` rounded to one significant figure (10,758 → 10,000; 840 → 800; 96 → 100). Positive
+    /// finite values only, which is all a fired report has; anything else is returned as it came.
+    static func oneSignificantFigure(_ value: Double) -> Double {
+        guard value.isFinite, value > 0 else { return value }
+        let magnitude = pow(10, floor(log10(value)))
+        return (value / magnitude).rounded() * magnitude
     }
 
     private static func describe(_ location: CLLocation, deliveredAt: Date?) -> String {
@@ -80,6 +116,10 @@ enum RawFixJumpCheck {
         let speed = location.speed < 0 ? "n/a" : String(format: "%.1fm/s", location.speed)
         let course = location.course < 0 ? "n/a" : String(format: "%.0f°", location.course)
         let age = deliveredAt.map { String(format: "%.1fs", $0.timeIntervalSince(location.timestamp)) } ?? "n/a"
-        return "\(stamp) hAcc \(hAcc) speed \(speed) course \(course) age \(age)"
+        var description = "\(stamp) hAcc \(hAcc) speed \(speed) course \(course) age \(age)"
+        // BIG-1044: the marker says only that this fix's value was exactly zero (true of −0.0 as well).
+        if location.coordinate.latitude == 0 { description += " ZERO-LATITUDE" }
+        if location.coordinate.longitude == 0 { description += " ZERO-LONGITUDE" }
+        return description
     }
 }

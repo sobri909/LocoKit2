@@ -118,4 +118,135 @@ final class RawFixJumpCheckTests: XCTestCase {
         XCTAssertTrue(line.contains("prev 2025-11-24T16:00:00.000Z hAcc 10m speed n/a course n/a age n/a"), line)
         XCTAssertTrue(line.contains("age 0.0s"), line)
     }
+
+    // MARK: - Zero-coordinate markers (BIG-1044)
+
+    private static let head = "Implausible jump between accepted raws (BIG-1032): "
+    private static let ordinaryAt0 = "2025-11-24T16:00:00.000Z hAcc 10m speed 24.8m/s course 187° age n/a"
+    private static let ordinaryAt1 = "2025-11-24T16:00:01.000Z hAcc 10m speed 24.8m/s course 187° age 0.0s"
+
+    /// A fix at an explicit coordinate, hAcc 10 m, at `t0 + seconds`.
+    private static func fixAt(latitude: Double, longitude: Double, seconds: TimeInterval = 0) -> CLLocation {
+        CLLocation(coordinate: CLLocationCoordinate2D(latitude: latitude, longitude: longitude),
+                   altitude: 0, horizontalAccuracy: 10, verticalAccuracy: 5,
+                   course: 187, speed: 24.8, timestamp: t0.addingTimeInterval(seconds))
+    }
+
+    /// The line's three parts: what precedes "; prev ", then each fix's description whole, so a test
+    /// compares a description by equality and nothing extra can ride in it. Fails when the pair does
+    /// not fire.
+    private func parts(previous: CLLocation, current: CLLocation) throws -> (head: String, prev: String, cur: String) {
+        let report = try XCTUnwrap(RawFixJumpCheck.report(previous: previous, current: current))
+        let line = RawFixJumpCheck.logLine(report, previous: previous, current: current,
+                                           previousDeliveredAt: nil, currentDeliveredAt: current.timestamp)
+        let atPrev = line.components(separatedBy: "; prev ")
+        XCTAssertEqual(atPrev.count, 2, line)
+        let atCur = (atPrev.last ?? "").components(separatedBy: "; cur ")
+        XCTAssertEqual(atCur.count, 2, line)
+        for fragment in ["10.0", "latitude", "longitude"] {
+            XCTAssertFalse(line.contains(fragment), "coordinate fragment \(fragment) in: \(line)")
+        }
+        return (atPrev[0], atCur[0], atCur.last ?? "")
+    }
+
+    func testOrdinaryLineIsPinnedByteForByte() throws {
+        // The whole line for a pair with no zero coordinate, as trunk `bd1190a` writes it. This test
+        // was run against that source unchanged; it is what "an ordinary line is unchanged" rests on.
+        let previous = Self.fix()
+        let current = Self.fix(northMetres: 11_132, seconds: 1, hAcc: 9, speed: 24.8, course: 251)
+        let report = try XCTUnwrap(RawFixJumpCheck.report(previous: previous, current: current))
+        let line = RawFixJumpCheck.logLine(report, previous: previous, current: current,
+                                           previousDeliveredAt: previous.timestamp.addingTimeInterval(0.2),
+                                           currentDeliveredAt: current.timestamp.addingTimeInterval(0.1))
+        XCTAssertEqual(line, "Implausible jump between accepted raws (BIG-1032): 11.1 km in 1.0 s, implied 11126 m/s (40053 km/h); "
+            + "prev 2025-11-24T16:00:00.000Z hAcc 10m speed 24.8m/s course 187° age 0.2s; "
+            + "cur 2025-11-24T16:00:01.000Z hAcc 9m speed 24.8m/s course 251° age 0.1s")
+    }
+
+    func testZeroLongitudeFixCarriesTheLongitudeMarkerOnly() throws {
+        // BIG-1029's hypothesised raw: the latitude right, the longitude exactly 0. From longitude 10
+        // at latitude 10 that is about 1,100 km in a second.
+        let line = try parts(previous: Self.fixAt(latitude: 10, longitude: 10),
+                             current: Self.fixAt(latitude: 10, longitude: 0, seconds: 1))
+        XCTAssertEqual(line.prev, Self.ordinaryAt0)
+        XCTAssertEqual(line.cur, Self.ordinaryAt1 + " ZERO-LONGITUDE")
+    }
+
+    func testZeroLongitudeOnThePreviousFixIsMarkedThere() throws {
+        // The way back out of the far fix: the zero-longitude raw is now "prev".
+        let line = try parts(previous: Self.fixAt(latitude: 10, longitude: 0),
+                             current: Self.fixAt(latitude: 10, longitude: 10, seconds: 1))
+        XCTAssertEqual(line.prev, Self.ordinaryAt0 + " ZERO-LONGITUDE")
+        XCTAssertEqual(line.cur, Self.ordinaryAt1)
+    }
+
+    func testZeroLatitudeFixCarriesTheLatitudeMarkerOnly() throws {
+        let line = try parts(previous: Self.fixAt(latitude: 10, longitude: 10),
+                             current: Self.fixAt(latitude: 0, longitude: 10, seconds: 1))
+        XCTAssertEqual(line.prev, Self.ordinaryAt0)
+        XCTAssertEqual(line.cur, Self.ordinaryAt1 + " ZERO-LATITUDE")
+    }
+
+    func testNearZeroCarriesNoMarker() throws {
+        // 0.0001° of longitude is about 11 m at this latitude: a real place, not the fault's signature.
+        let line = try parts(previous: Self.fixAt(latitude: 10, longitude: 10),
+                             current: Self.fixAt(latitude: 10, longitude: 0.0001, seconds: 1))
+        XCTAssertEqual(line.prev, Self.ordinaryAt0)
+        XCTAssertEqual(line.cur, Self.ordinaryAt1)
+        XCTAssertFalse(line.head.contains("about"), "an unmarked pair prints its exact distance: \(line.head)")
+    }
+
+    func testNegativeZeroCountsAsZero() throws {
+        let line = try parts(previous: Self.fixAt(latitude: 10, longitude: 10),
+                             current: Self.fixAt(latitude: 10, longitude: -0.0, seconds: 1))
+        XCTAssertEqual(line.cur, Self.ordinaryAt1 + " ZERO-LONGITUDE")
+    }
+
+    func testBothZeroCarriesBothMarkers() throws {
+        // Nothing before the jump check refuses 0,0 (the Kalman does, later), so this pair is real.
+        let line = try parts(previous: Self.fixAt(latitude: 10, longitude: 10),
+                             current: Self.fixAt(latitude: 0, longitude: 0, seconds: 1))
+        XCTAssertEqual(line.cur, Self.ordinaryAt1 + " ZERO-LATITUDE ZERO-LONGITUDE")
+    }
+
+    func testHasZeroCoordinate() {
+        XCTAssertTrue(RawFixJumpCheck.hasZeroCoordinate(Self.fixAt(latitude: 10, longitude: 0)))
+        XCTAssertTrue(RawFixJumpCheck.hasZeroCoordinate(Self.fixAt(latitude: 0, longitude: 10)))
+        XCTAssertTrue(RawFixJumpCheck.hasZeroCoordinate(Self.fixAt(latitude: 10, longitude: -0.0)))
+        XCTAssertFalse(RawFixJumpCheck.hasZeroCoordinate(Self.fixAt(latitude: 10, longitude: 0.0001)))
+        XCTAssertFalse(RawFixJumpCheck.hasZeroCoordinate(Self.fix()))
+    }
+
+    // MARK: - A marked pair's distance and speed are coarse (BIG-1044)
+
+    func testMarkedPairPrintsDistanceAndSpeedToOneFigure() throws {
+        // 10° of longitude at latitude 10 is about 1,096 km. With one end on the meridian the exact
+        // figure would give the other end's longitude along its latitude, so one figure only.
+        let expected = Self.head + "about 1000 km in 1.0 s, implied about 1000000 m/s (about 4000000 km/h)"
+        let into = try parts(previous: Self.fixAt(latitude: 10, longitude: 10),
+                             current: Self.fixAt(latitude: 10, longitude: 0, seconds: 1))
+        XCTAssertEqual(into.head, expected)
+        let out = try parts(previous: Self.fixAt(latitude: 10, longitude: 0),
+                            current: Self.fixAt(latitude: 10, longitude: 10, seconds: 1))
+        XCTAssertEqual(out.head, expected)
+    }
+
+    func testMarkedPairUnderAKilometreIsCoarseToo() throws {
+        // 0.006° of longitude at latitude 10 is about 657 m, past the 500 m floor.
+        let line = try parts(previous: Self.fixAt(latitude: 10, longitude: 0.006),
+                             current: Self.fixAt(latitude: 10, longitude: 0, seconds: 1))
+        XCTAssertEqual(line.head, Self.head + "about 700 m in 1.0 s, implied about 700 m/s (about 2000 km/h)")
+    }
+
+    func testOneSignificantFigure() {
+        XCTAssertEqual(RawFixJumpCheck.oneSignificantFigure(10_758.3), 10_000)
+        XCTAssertEqual(RawFixJumpCheck.oneSignificantFigure(840), 800)
+        XCTAssertEqual(RawFixJumpCheck.oneSignificantFigure(96), 100)
+        XCTAssertEqual(RawFixJumpCheck.oneSignificantFigure(950), 1_000)
+        XCTAssertEqual(RawFixJumpCheck.oneSignificantFigure(0.64), 0.6, accuracy: 1e-12)
+        XCTAssertEqual(RawFixJumpCheck.oneSignificantFigure(0), 0)
+        XCTAssertEqual(RawFixJumpCheck.oneSignificantFigure(-5), -5)
+        XCTAssertEqual(RawFixJumpCheck.oneSignificantFigure(.infinity), .infinity)
+        XCTAssertTrue(RawFixJumpCheck.oneSignificantFigure(.nan).isNaN)
+    }
 }
