@@ -108,6 +108,20 @@ enum RawFixJumpCheck {
         return (value / magnitude).rounded() * magnitude
     }
 
+    /// What the intake appends to a line for the pairs it counted and did not describe since the
+    /// previous line (the one-a-minute cap). Empty when there were none. BIG-1044: a counted pair in
+    /// which either fix had a zero coordinate would lose its marker with its description, so those
+    /// are counted beside the total. It counts pairs, not fixes: one zero fix is usually two pairs, the
+    /// way in and the way out. With none of them the suffix is BIG-1032's, unchanged.
+    static func suppressedSuffix(pairs: Int, withZeroCoordinate: Int) -> String {
+        guard pairs > 0 else { return "" }
+        var suffix = "; +\(pairs) more such pair(s) since the previous line"
+        if withZeroCoordinate > 0 {
+            suffix += ", \(withZeroCoordinate) with a ZERO-LATITUDE or ZERO-LONGITUDE fix"
+        }
+        return suffix
+    }
+
     private static func describe(_ location: CLLocation, deliveredAt: Date?) -> String {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]

@@ -118,6 +118,7 @@ public final class LocomotionManager: @unchecked Sendable {
     private var lastRawDeliveredAt: Date?
     private var lastJumpLogAt: Date?
     private var suppressedJumpCount = 0
+    private var suppressedZeroCoordinateJumpCount = 0
 
     // MARK: -
 
@@ -438,15 +439,20 @@ public final class LocomotionManager: @unchecked Sendable {
         if let lastRaw = lastRawLocation, let jump = RawFixJumpCheck.report(previous: lastRaw, current: location) {
             if let lastLog = lastJumpLogAt, deliveredAt.timeIntervalSince(lastLog) < RawFixJumpCheck.minimumLogInterval {
                 suppressedJumpCount += 1
-            } else {
-                var line = RawFixJumpCheck.logLine(jump, previous: lastRaw, current: location,
-                                                   previousDeliveredAt: lastRawDeliveredAt, currentDeliveredAt: deliveredAt)
-                if suppressedJumpCount > 0 {
-                    line += "; +\(suppressedJumpCount) more such pair(s) since the previous line"
+                // BIG-1044: a counted pair is not described, so its zero-coordinate marker would be
+                // lost; count those too, for the next line.
+                if RawFixJumpCheck.hasZeroCoordinate(lastRaw) || RawFixJumpCheck.hasZeroCoordinate(location) {
+                    suppressedZeroCoordinateJumpCount += 1
                 }
+            } else {
+                let line = RawFixJumpCheck.logLine(jump, previous: lastRaw, current: location,
+                                                   previousDeliveredAt: lastRawDeliveredAt, currentDeliveredAt: deliveredAt)
+                    + RawFixJumpCheck.suppressedSuffix(pairs: suppressedJumpCount,
+                                                       withZeroCoordinate: suppressedZeroCoordinateJumpCount)
                 Log.info(line, subsystem: .locomotion)
                 lastJumpLogAt = deliveredAt
                 suppressedJumpCount = 0
+                suppressedZeroCoordinateJumpCount = 0
             }
         }
 

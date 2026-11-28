@@ -249,4 +249,18 @@ final class RawFixJumpCheckTests: XCTestCase {
         XCTAssertEqual(RawFixJumpCheck.oneSignificantFigure(.infinity), .infinity)
         XCTAssertTrue(RawFixJumpCheck.oneSignificantFigure(.nan).isNaN)
     }
+
+    // MARK: - Pairs counted under the one-a-minute cap (BIG-1044)
+
+    func testSuppressedSuffixIsUnchangedWithoutAZeroCoordinatePair() {
+        XCTAssertEqual(RawFixJumpCheck.suppressedSuffix(pairs: 0, withZeroCoordinate: 0), "")
+        // BIG-1032's suffix, byte for byte.
+        XCTAssertEqual(RawFixJumpCheck.suppressedSuffix(pairs: 3, withZeroCoordinate: 0),
+                       "; +3 more such pair(s) since the previous line")
+    }
+
+    func testSuppressedSuffixCountsZeroCoordinatePairs() {
+        XCTAssertEqual(RawFixJumpCheck.suppressedSuffix(pairs: 3, withZeroCoordinate: 2),
+                       "; +3 more such pair(s) since the previous line, 2 with a ZERO-LATITUDE or ZERO-LONGITUDE fix")
+    }
 }
