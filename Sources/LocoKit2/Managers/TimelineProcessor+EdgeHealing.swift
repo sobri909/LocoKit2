@@ -72,15 +72,23 @@ extension TimelineProcessor {
             return
         }
 
-        // check for full containment by another item first
+        // check for full containment by another item first. BIG-1058: a data gap is never a container.
+        // A gap's two samples only mark where recording stopped and resumed, so an item inside its date
+        // range is data the gap is wrong about, and moving that item's samples into the gap deleted a
+        // visit or trip the user could see (an import over days that already hold a gap; a gap written
+        // the wrong way round by the edge heals below, before they kept to their own side). The item is
+        // kept and nothing more: the gap still covers it, and where the gap is linked to both of its own
+        // neighbours the item's edges stay nil, since neither neighbour gives up the gap for it.
         let container = try await Database.pool.read { db in
-            let request = TimelineItem
+            let candidates = try TimelineItem
                 .itemBaseRequest(includeSamples: false)
                 .filter { $0.startDate <= dateRange.start }
                 .filter { $0.endDate >= dateRange.end }
                 .filter { $0.deleted == false && $0.disabled == false }
                 .filter { $0.id != item.id }
-            return try request.asRequest(of: TimelineItem.self).fetchOne(db)
+                .asRequest(of: TimelineItem.self)
+                .fetchAll(db)
+            return try candidates.first { try !holdsOnlyRecordingOffSamples($0, db: db) }
         }
 
         // if fully contained, transfer samples and delete (but not if locked)
@@ -110,6 +118,16 @@ extension TimelineProcessor {
         if item.base.nextItemId == nil {
             try await healNextEdge(of: item)
         }
+    }
+
+    /// `TimelineItem.isDataGap` asked of the database, for an item fetched without its samples: a trip
+    /// with at least one sample, every one of them in recording state off. A gap that has already been
+    /// given other samples (by the containment move, before this check existed) is not one by either test.
+    private nonisolated static func holdsOnlyRecordingOffSamples(_ item: TimelineItem, db: GRDB.Database) throws -> Bool {
+        if item.isVisit { return false }
+        let samples = LocomotionSample.filter(LocomotionSample.Columns.timelineItemId == item.id)
+        if try samples.isEmpty(db) { return false }
+        return try samples.filter(LocomotionSample.Columns.recordingState != RecordingState.off.rawValue).isEmpty(db)
     }
 
     private static func healPreviousEdge(of item: TimelineItem) async throws {
