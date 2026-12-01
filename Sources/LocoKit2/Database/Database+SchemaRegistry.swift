@@ -25,7 +25,7 @@ public struct TriggerDefinition: Sendable {
     public let name: String
     public let table: String
     public let family: TriggerFamily
-    /// Columns of `table` that the body names and that a delayed migration adds. Creation waits until
+    /// Columns that the body names and that a delayed migration adds. Creation waits until
     /// they exist (BIG-963): SQLite accepts a trigger that names a missing column, then fails every
     /// statement that fires it, so a migration chain that stalled before the column landed would turn
     /// the launch-time repair, which runs after migrations whether or not they succeeded, into a

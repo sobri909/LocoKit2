@@ -144,7 +144,9 @@ extension Database {
     /// For the item a sample has just joined (an insert with its item set, or a move in). A sample that
     /// is not recording-off settles it without a look at the others: the item is not a gap. That is
     /// the recorder's path, one primary-key seek and no write once the value is 0. A recording-off
-    /// sample asks the rule. `IS NOT` so a NULL is given a value too, and so nothing is written (and
+    /// sample asks the rule, unless the item is already stored as a gap: it stays one, and asking would
+    /// walk every off sample it holds, once per sample joining (quadratic for a large all-off item;
+    /// BIG-1062's review). `IS NOT` so a NULL is given a value too, and so nothing is written (and
     /// `lastSaved` not re-stamped) when the value would not change.
     private static func dataGapJoinedSQL(sample: String) -> String {
         """
@@ -155,25 +157,38 @@ extension Database {
         UPDATE TimelineItemBase SET isDataGap = \(isDataGapRule(itemId: "\(sample).timelineItemId"))
             WHERE id = \(sample).timelineItemId
             AND \(sample).recordingState = \(RecordingState.off.rawValue)
+            AND isDataGap IS NOT 1
             AND isDataGap IS NOT \(isDataGapRule(itemId: "\(sample).timelineItemId"));
         """
     }
 
-    /// For the item a sample has just left (a move away, or a delete). Only two departures can change
-    /// the answer: a sample that was not recording-off leaving a trip (what remains may be all off),
-    /// and any sample leaving an item whose value is not 0 (a gap's last sample makes it empty, which
-    /// is not a gap). Everything else, a visit being pruned or merged away above all, stops at the
-    /// first two terms with no look at the samples.
+    /// For the item a sample has just left (a move away, or a delete). Two statements, each trusting
+    /// the stored value for what it is:
+    ///   - an item stored as a gap holds only off samples, so a departure can change the answer only
+    ///     by emptying it (an item with no samples is not a gap). One index seek; the rule itself
+    ///     would walk every remaining off sample, once per departure;
+    ///   - an item not stored as a gap can become one only when a sample that was not off leaves a
+    ///     trip, so only that departure, or one from a row with no value yet, asks the rule.
+    /// Everything else, a visit being pruned or merged away above all, stops before any look at the
+    /// samples.
     private static let dataGapLeftSQL = """
+        UPDATE TimelineItemBase SET isDataGap = 0
+            WHERE id = OLD.timelineItemId
+            AND isDataGap = 1
+            AND NOT EXISTS (SELECT 1 FROM LocomotionSample WHERE timelineItemId = OLD.timelineItemId);
         UPDATE TimelineItemBase SET isDataGap = \(isDataGapRule(itemId: "OLD.timelineItemId"))
             WHERE id = OLD.timelineItemId
-            AND (isDataGap IS NOT 0 OR (isVisit = 0 AND OLD.recordingState != \(RecordingState.off.rawValue)))
+            AND isDataGap IS NOT 1
+            AND (isDataGap IS NULL OR (isVisit = 0 AND OLD.recordingState != \(RecordingState.off.rawValue)))
             AND isDataGap IS NOT \(isDataGapRule(itemId: "OLD.timelineItemId"));
         """
 
     /// The sample side of `TimelineItemBase.isDataGap`: the column is only ever right because every way
     /// a sample row can come to name an item, stop naming it, or change its recording state passes
-    /// through one of these. Nothing in Swift writes the column after an item's insert.
+    /// through one of these. Nothing in Swift writes the column after an item's insert. One way past
+    /// them, shared with the sample-date triggers above: an `INSERT OR REPLACE` that displaces a sample
+    /// deletes the old row without firing delete triggers (`recursive_triggers` is off). No code
+    /// replaces samples.
     static let dataGapTriggers: [TriggerDefinition] = [
         TriggerDefinition(name: "LocomotionSample_AFTER_INSERT_isDataGap", table: "LocomotionSample", family: .dataGap, requiredColumns: ["TimelineItemBase.isDataGap"], body: """
             AFTER INSERT ON LocomotionSample

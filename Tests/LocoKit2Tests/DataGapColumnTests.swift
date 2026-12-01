@@ -212,6 +212,31 @@ final class DataGapColumnTests: XCTestCase {
         XCTAssertEqual(offOnly, true, "only the off sample is left: by the rule this is a gap")
     }
 
+    /// What merges and `createSplitItem` do: samples moved from one item straight to another in one
+    /// statement, so the trigger's joined and left halves both act, on two different items.
+    func testSamplesMovedFromOneItemToAnotherSetBothItems() async throws {
+        let window = TimelineTestFixtures.freshWindow()
+        let (gapId, tripId) = try await Database.pool.write { db in
+            let gap = try TimelineTestFixtures.makeDataGap(start: window, duration: 3600, at: Self.here, db: db)
+            let trip = try TimelineTestFixtures.makeItem(isVisit: false, start: window.addingTimeInterval(7200), count: 3, at: Self.here, db: db)
+            return (gap.id, trip.id)
+        }
+        let offSamples = try await Self.sampleIds(of: gapId)
+        let recordingSamples = try await Self.sampleIds(of: tripId)
+
+        try await Self.move(offSamples, to: tripId)
+        let emptiedGap = try await Self.stored(gapId)
+        let mixedTrip = try await Self.stored(tripId)
+        XCTAssertEqual(emptiedGap, false, "the gap gave both samples away: empty, not a gap")
+        XCTAssertEqual(mixedTrip, false, "the trip still holds recording samples")
+
+        try await Self.move(recordingSamples, to: gapId)
+        let nowTrip = try await Self.stored(gapId)
+        let nowGap = try await Self.stored(tripId)
+        XCTAssertEqual(nowTrip, false, "recording samples moved in: not a gap")
+        XCTAssertEqual(nowGap, true, "the item they left holds only the two off samples: a gap by the rule")
+    }
+
     /// A visit is never a gap, whatever its samples (real databases hold visits made of gap bookends).
     func testAVisitHoldingOnlyOffSamplesIsStoredFalse() async throws {
         let window = TimelineTestFixtures.freshWindow()
@@ -379,6 +404,28 @@ final class DataGapColumnTests: XCTestCase {
         let decoded = try JSONDecoder().decode(TimelineItemBase.self, from: older)
         XCTAssertNil(decoded.isDataGap)
         XCTAssertEqual(decoded.id, base.id)
+    }
+
+    /// A database whose migration has not landed, at GRDB's own row coding: a read decodes to nil, and
+    /// an insert fails, because the insert names every column of the record (the review's finding;
+    /// true of any column a delayed migration adds).
+    func testWithoutTheColumnAReadDecodesNilAndAnInsertFails() throws {
+        let queue = try DatabaseQueue()
+        try queue.write { db in
+            try db.execute(sql: """
+                CREATE TABLE TimelineItemBase (
+                    id TEXT PRIMARY KEY, lastSaved DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, isVisit BOOLEAN NOT NULL,
+                    startDate DATETIME, endDate DATETIME, source TEXT NOT NULL, sourceVersion TEXT NOT NULL,
+                    disabled BOOLEAN NOT NULL, deleted BOOLEAN NOT NULL, locked BOOLEAN NOT NULL, samplesChanged BOOLEAN NOT NULL,
+                    previousItemId TEXT, nextItemId TEXT, stepCount INTEGER, floorsAscended INTEGER, floorsDescended INTEGER,
+                    averageAltitude DOUBLE, activeEnergyBurned DOUBLE, averageHeartRate DOUBLE, maxHeartRate DOUBLE, healthUpdated DATETIME);
+                INSERT INTO TimelineItemBase (id, isVisit, source, sourceVersion, disabled, deleted, locked, samplesChanged)
+                    VALUES ('old-row', 0, 'LocoKit2', '1', 0, 0, 0, 0);
+                """)
+            let row = try XCTUnwrap(try TimelineItemBase.fetchOne(db, key: "old-row"))
+            XCTAssertNil(row.isDataGap, "a row read from a table without the column decodes with no value")
+            XCTAssertThrowsError(try TimelineItemBase(isVisit: false).insert(db), "an insert names the missing column")
+        }
     }
 
     /// BIG-963's rule: a registry trigger that names a column a delayed migration adds waits for it.

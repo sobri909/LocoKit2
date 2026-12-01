@@ -343,8 +343,13 @@ extension Database {
         // seconds cold on a 4.3 GB database (measured on the fleet's Mac mini; phones unmeasured).
         // foreignKeyChecks: .immediate — a column add, nothing dropped or renamed. Not wrapped in
         // try?: a failure here is real and must leave the migration unrecorded, to run again whole
-        // at the next launch (BIG-792). Until it lands, rows decode with a nil isDataGap and
-        // `TimelineItem.isDataGap` answers from samples alone, as it always has.
+        // at the next launch (BIG-792). Until it lands, READS still work (rows decode with a nil
+        // isDataGap and `TimelineItem.isDataGap` answers from samples alone), but every INSERT of
+        // an item row fails: GRDB's insert names every column of the record, this one included. The
+        // same is true of any column-add migration that has not landed; what is different here is
+        // that this one also reads the samples index, so it can fail where a bare ALTER would not,
+        // and a migration that throws also holds back every migration registered after it. The
+        // review's lean (on the ticket) is to move the fill out of the migration for that reason.
         migrator.registerMigration("TimelineItemBase.isDataGap", foreignKeyChecks: .immediate) { db in
             let columns = try db.columns(in: "TimelineItemBase").map(\.name)
             if !columns.contains("isDataGap") {
