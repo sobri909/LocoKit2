@@ -4,12 +4,16 @@
 //
 //  Created by Claude on 2026-12-01
 //
-//  BIG-1058: the nearest-item search behind a nil edge took the closest item on EITHER side. With a longer
-//  real gap before an item than the span to the end of the item after it, healing the previous edge chose
-//  the item after, and since that is more than the direct-connect threshold away it wrote a "data gap"
-//  between the two the wrong way round: a gap item whose two samples sit at the later item's end and the
-//  earlier item's start, so its date range covers both. (A real case: a workout imported 101 minutes
-//  after the last recorded item, with a 25-minute visit after it.)
+//  BIG-1058: two faults in edge healing that together delete an item the user can see.
+//
+//  1. The nearest-item search behind a nil edge took the closest item on EITHER side. With a longer real
+//     gap before an item than the span to the end of the item after it, healing the previous edge chose
+//     the item after, and since that is more than the direct-connect threshold away it wrote a "data gap"
+//     between the two the wrong way round: a gap item whose two samples sit at the later item's end and
+//     the earlier item's start, so its date range covers both. (A real case: a workout imported 101
+//     minutes after the last recorded item, with a 25-minute visit after it.)
+//  2. The containment move took any live item whose range covers the healed item as its container, a
+//     data gap included, so the next heal of the item after moved its samples into that gap and deleted it.
 
 import XCTest
 import CoreLocation
@@ -145,6 +149,101 @@ final class GapContainmentTests: XCTestCase {
         XCTAssertNil(itemEdges.previous, "an item that overlaps this one's start by more than the threshold is not linked")
         let earlierEdges = try await Self.edges(of: earlier)
         XCTAssertNil(earlierEdges.next, "and no gap is written between them")
+    }
+
+    // MARK: - 2. what may be a container
+
+    /// An unlocked visit inside a data gap's date range is not moved into the gap.
+    func testAnItemInsideADataGapIsNotAbsorbedByIt() async throws {
+        let start = TimelineTestFixtures.freshWindow()
+        let (gap, inside) = try await Database.pool.write { db in
+            let gap = try TimelineTestFixtures.makeDataGap(start: start, duration: 3 * 3600, at: Self.coordinate, db: db)
+            let inside = try TimelineTestFixtures.makeItem(isVisit: true, start: start.addingTimeInterval(3600), count: 10, at: Self.coordinate, db: db)
+            return (gap.id, inside.id)
+        }
+
+        try await TimelineProcessor.healEdges(itemId: inside)
+
+        let insideItem = try await Self.item(inside)
+        XCTAssertFalse(insideItem.deleted, "the visit is not deleted")
+        XCTAssertEqual(insideItem.samples?.count, 10, "and keeps its samples")
+        let gapItem = try await Self.item(gap)
+        XCTAssertEqual(gapItem.samples?.count, 2, "the gap still holds only its two samples")
+    }
+
+    /// Control: containment by an ordinary item still moves the samples and deletes the contained item,
+    /// as before.
+    func testAnItemInsideAnOrdinaryItemIsStillAbsorbed() async throws {
+        let start = TimelineTestFixtures.freshWindow()
+        let (container, inside) = try await Database.pool.write { db in
+            let container = try TimelineTestFixtures.makeItem(isVisit: true, start: start, count: 30, at: Self.coordinate, db: db)
+            let inside = try TimelineTestFixtures.makeItem(isVisit: false, start: start.addingTimeInterval(10 * 60 + 30), count: 3, at: Self.coordinate, db: db)
+            return (container.id, inside.id)
+        }
+
+        try await TimelineProcessor.healEdges(itemId: inside)
+
+        let insideItem = try await Self.item(inside)
+        XCTAssertTrue(insideItem.deleted, "the contained trip is deleted")
+        let containerItem = try await Self.item(container)
+        XCTAssertEqual(containerItem.samples?.count, 33, "and its three samples are the container's")
+    }
+
+    /// With a data gap and an ordinary item both covering the healed item, containment still happens and
+    /// the ordinary one is the container. This passes on the old code too in this layout (its unordered
+    /// fetch returned the ordinary item), so it does not pin the fault; it is here against a change that
+    /// would skip containment whenever a gap is among the covering items.
+    func testAnOrdinaryContainerIsUsedWhenAGapAlsoCoversTheItem() async throws {
+        let start = TimelineTestFixtures.freshWindow()
+        let (gap, container, inside) = try await Database.pool.write { db in
+            let gap = try TimelineTestFixtures.makeDataGap(start: start, duration: 3 * 3600, at: Self.coordinate, db: db)
+            let container = try TimelineTestFixtures.makeItem(isVisit: true, start: start.addingTimeInterval(3600), count: 30, at: Self.coordinate, db: db)
+            let inside = try TimelineTestFixtures.makeItem(isVisit: false, start: start.addingTimeInterval(3600 + 10 * 60 + 30), count: 3, at: Self.coordinate, db: db)
+            return (gap.id, container.id, inside.id)
+        }
+
+        try await TimelineProcessor.healEdges(itemId: inside)
+
+        let insideItem = try await Self.item(inside)
+        XCTAssertTrue(insideItem.deleted, "the contained trip is deleted")
+        let containerItem = try await Self.item(container)
+        XCTAssertEqual(containerItem.samples?.count, 33, "its samples went to the ordinary container")
+        let gapItem = try await Self.item(gap)
+        XCTAssertEqual(gapItem.samples?.count, 2, "and none to the gap")
+    }
+
+    /// The stored state itself, as found in real data: trip → visit → gap → trip, the gap written the
+    /// wrong way round by the old search, the trip after the visit unlinked. Two passes over the four
+    /// must leave the visit alone. (Which of the visit and the gap the last trip links back to is a tie
+    /// on their equal end dates, so it is not asserted.)
+    func testTheStoredCycleNoLongerCostsTheVisit() async throws {
+        let staged = try await Self.stageImportAfterALongGap()
+        guard let visit = try await TimelineItem.fetchItem(itemId: staged.after, includeSamples: false),
+              let trip = try await TimelineItem.fetchItem(itemId: staged.imported, includeSamples: false) else {
+            return XCTFail("staging: items not found")
+        }
+        let written = try await TimelineProcessor.createDataGapItem(between: visit, and: trip)
+        XCTAssertTrue(written, "staging: the wrong-way gap is written")
+        try await Database.pool.write { db in
+            try TimelineTestFixtures.link(db, staged.imported, staged.after)
+        }
+        let visitEdges = try await Self.edges(of: staged.after)
+        let gapId = try XCTUnwrap(visitEdges.next, "staging: the visit's next edge is the gap")
+        let tripEdges = try await Self.edges(of: staged.imported)
+        XCTAssertEqual(tripEdges.previous, gapId, "staging: the trip's previous edge is the gap")
+        XCTAssertEqual(tripEdges.next, staged.after, "staging: the trip's next edge is the visit")
+
+        for _ in 0..<2 {
+            for id in [staged.imported, staged.after, gapId, staged.later] {
+                try await TimelineProcessor.healEdges(itemId: id)
+            }
+        }
+
+        let after = try await Self.item(staged.after)
+        XCTAssertFalse(after.deleted, "the visit inside the wrong-way gap is not deleted")
+        XCTAssertEqual(after.samples?.count, 25, "and keeps its 25 samples")
+        let laterEdges = try await Self.edges(of: staged.later)
+        XCTAssertNotNil(laterEdges.previous, "the trip after the visit gets a previous edge")
     }
 
     // MARK: - Helpers
