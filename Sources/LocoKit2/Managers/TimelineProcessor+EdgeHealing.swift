@@ -119,15 +119,23 @@ extension TimelineProcessor {
 
         // use a wider search window to find nearest items regardless of threshold
         let searchWindow: TimeInterval = .hours(24)
-        
-        // find nearest item within a larger window
+        let overlapAllowance = edgeHealingThreshold
+
+        // find the nearest item that could be this one's previous item: one that starts before this one
+        // starts, and ends before it starts or overlaps its start by no more than the direct-connect
+        // threshold. BIG-1058: the search used to take the nearest end date within a day on either side,
+        // so an item AFTER this one could be the nearest (a 101-minute gap before an imported workout, a
+        // visit ending 65 minutes after its start), and a "data gap" was then written between the two
+        // the wrong way round, its date range covering both. The start-date test is what keeps a short
+        // item after this one out when its end falls inside the threshold.
         let nearest = try await Database.pool.read { db in
             let request = TimelineItem
                 .itemBaseRequest(includeSamples: false)
                 .filter { $0.deleted == false && $0.disabled == false }
                 .filter { $0.id != item.id }
+                .filter { $0.startDate < dateRange.start }
                 .filter { $0.endDate >= dateRange.start - searchWindow }
-                .filter { $0.endDate <= dateRange.start + searchWindow }
+                .filter { $0.endDate <= dateRange.start + overlapAllowance }
                 .annotated(with: SQL(sql: "ABS(strftime('%s', endDate) - strftime('%s', ?))",
                                     arguments: [dateRange.start]).forKey("gap"))
                 .order(literal: "gap")
@@ -181,14 +189,18 @@ extension TimelineProcessor {
 
         // use a wider search window to find nearest items regardless of threshold
         let searchWindow: TimeInterval = .hours(24)
-        
-        // find nearest item within a larger window
+        let overlapAllowance = edgeHealingThreshold
+
+        // find the nearest item that could be this one's next item: one that ends after this one ends,
+        // and starts after it ends or overlaps its end by no more than the direct-connect threshold
+        // (BIG-1058; the mirror of the bounds in healPreviousEdge)
         let nearest = try await Database.pool.read { db in
             let request = TimelineItem
                 .itemBaseRequest(includeSamples: false)
                 .filter { $0.deleted == false && $0.disabled == false }
                 .filter { $0.id != item.id }
-                .filter { $0.startDate >= dateRange.end - searchWindow }
+                .filter { $0.endDate > dateRange.end }
+                .filter { $0.startDate >= dateRange.end - overlapAllowance }
                 .filter { $0.startDate <= dateRange.end + searchWindow }
                 .annotated(with: SQL(sql: "ABS(strftime('%s', startDate) - strftime('%s', ?))",
                                     arguments: [dateRange.end]).forKey("gap"))
