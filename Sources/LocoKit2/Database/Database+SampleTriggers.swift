@@ -11,6 +11,7 @@ extension Database {
     func addSampleTriggers(to migrator: inout DatabaseMigrator) {
         migrator.registerMigration("Initial sample triggers") { db in
             try Database.createTriggers(family: .sampleDates, in: db)
+            try Database.createTriggers(family: .dataGap, in: db)
         }
     }
 
@@ -122,6 +123,107 @@ extension Database {
             END;
             """),
     ]
+
+    // MARK: - Data gap flag (BIG-1062)
+
+    /// The rule `TimelineItemBase.isDataGap` stores, as SQL over the item whose id is `itemId` (a
+    /// column of the row being updated, or a trigger's `NEW.`/`OLD.` value): a trip with at least one
+    /// sample and none that is not recording-off. The same rule as `TimelineItem.isDataGap` computes
+    /// from loaded samples. Every sample row that names the item counts: samples have no deleted flag,
+    /// and an item's samples all carry the item's own `disabled`. To be evaluated inside an UPDATE of
+    /// `TimelineItemBase`, where the bare `isVisit` is the item row's own.
+    static func isDataGapRule(itemId: String) -> String {
+        """
+        (isVisit = 0
+            AND EXISTS (SELECT 1 FROM LocomotionSample WHERE timelineItemId = \(itemId))
+            AND NOT EXISTS (SELECT 1 FROM LocomotionSample
+                WHERE timelineItemId = \(itemId) AND recordingState != \(RecordingState.off.rawValue)))
+        """
+    }
+
+    /// For the item a sample has just joined (an insert with its item set, or a move in). A sample that
+    /// is not recording-off settles it without a look at the others: the item is not a gap. That is
+    /// the recorder's path, one primary-key seek and no write once the value is 0. A recording-off
+    /// sample asks the rule. `IS NOT` so a NULL is given a value too, and so nothing is written (and
+    /// `lastSaved` not re-stamped) when the value would not change.
+    private static func dataGapJoinedSQL(sample: String) -> String {
+        """
+        UPDATE TimelineItemBase SET isDataGap = 0
+            WHERE id = \(sample).timelineItemId
+            AND \(sample).recordingState != \(RecordingState.off.rawValue)
+            AND isDataGap IS NOT 0;
+        UPDATE TimelineItemBase SET isDataGap = \(isDataGapRule(itemId: "\(sample).timelineItemId"))
+            WHERE id = \(sample).timelineItemId
+            AND \(sample).recordingState = \(RecordingState.off.rawValue)
+            AND isDataGap IS NOT \(isDataGapRule(itemId: "\(sample).timelineItemId"));
+        """
+    }
+
+    /// For the item a sample has just left (a move away, or a delete). Only two departures can change
+    /// the answer: a sample that was not recording-off leaving a trip (what remains may be all off),
+    /// and any sample leaving an item whose value is not 0 (a gap's last sample makes it empty, which
+    /// is not a gap). Everything else, a visit being pruned or merged away above all, stops at the
+    /// first two terms with no look at the samples.
+    private static let dataGapLeftSQL = """
+        UPDATE TimelineItemBase SET isDataGap = \(isDataGapRule(itemId: "OLD.timelineItemId"))
+            WHERE id = OLD.timelineItemId
+            AND (isDataGap IS NOT 0 OR (isVisit = 0 AND OLD.recordingState != \(RecordingState.off.rawValue)))
+            AND isDataGap IS NOT \(isDataGapRule(itemId: "OLD.timelineItemId"));
+        """
+
+    /// The sample side of `TimelineItemBase.isDataGap`: the column is only ever right because every way
+    /// a sample row can come to name an item, stop naming it, or change its recording state passes
+    /// through one of these. Nothing in Swift writes the column after an item's insert.
+    static let dataGapTriggers: [TriggerDefinition] = [
+        TriggerDefinition(name: "LocomotionSample_AFTER_INSERT_isDataGap", table: "LocomotionSample", family: .dataGap, requiredColumns: ["TimelineItemBase.isDataGap"], body: """
+            AFTER INSERT ON LocomotionSample
+            WHEN NEW.timelineItemId IS NOT NULL
+            BEGIN
+                \(dataGapJoinedSQL(sample: "NEW"))
+            END;
+            """),
+
+        TriggerDefinition(name: "LocomotionSample_AFTER_UPDATE_timelineItemId_isDataGap", table: "LocomotionSample", family: .dataGap, requiredColumns: ["TimelineItemBase.isDataGap"], body: """
+            AFTER UPDATE OF timelineItemId ON LocomotionSample
+            WHEN OLD.timelineItemId IS NOT NEW.timelineItemId
+            BEGIN
+                \(dataGapJoinedSQL(sample: "NEW"))
+                \(dataGapLeftSQL)
+            END;
+            """),
+
+        TriggerDefinition(name: "LocomotionSample_AFTER_DELETE_isDataGap", table: "LocomotionSample", family: .dataGap, requiredColumns: ["TimelineItemBase.isDataGap"], body: """
+            AFTER DELETE ON LocomotionSample
+            WHEN OLD.timelineItemId IS NOT NULL
+            BEGIN
+                \(dataGapLeftSQL)
+            END;
+            """),
+
+        // No Swift path changes a stored sample's recordingState (the property is a `let`). This is
+        // the schema's own guarantee, for SQL run by hand or by a later repair.
+        TriggerDefinition(name: "LocomotionSample_AFTER_UPDATE_recordingState_isDataGap", table: "LocomotionSample", family: .dataGap, requiredColumns: ["TimelineItemBase.isDataGap"], body: """
+            AFTER UPDATE OF recordingState ON LocomotionSample
+            WHEN NEW.timelineItemId IS NOT NULL AND OLD.recordingState IS NOT NEW.recordingState
+            BEGIN
+                UPDATE TimelineItemBase SET isDataGap = \(isDataGapRule(itemId: "NEW.timelineItemId"))
+                    WHERE id = NEW.timelineItemId
+                    AND isDataGap IS NOT \(isDataGapRule(itemId: "NEW.timelineItemId"));
+            END;
+            """),
+    ]
+
+    /// Gives `isDataGap` to rows that existed before the triggers did: marks every item the rule
+    /// calls a gap, and clears a mark the rule no longer supports. Rows already right are not written,
+    /// so only the gaps' `lastSaved` moves. One index seek and, for most trips, one sample row per
+    /// trip: about seven seconds cold on a 4.3 GB database with 31,000 trips (a Mac mini, BIG-1062).
+    static func fillDataGapFlags(in db: GRDB.Database) throws -> Int {
+        try db.execute(sql: """
+            UPDATE TimelineItemBase SET isDataGap = \(isDataGapRule(itemId: "TimelineItemBase.id"))
+            WHERE isDataGap IS NOT \(isDataGapRule(itemId: "TimelineItemBase.id"))
+            """)
+        return db.changesCount
+    }
 
     // MARK: - Disabled state: item→sample cascade + sample-side guards
 

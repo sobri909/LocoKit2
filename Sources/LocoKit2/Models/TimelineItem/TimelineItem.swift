@@ -131,9 +131,15 @@ public struct TimelineItem: FetchableRecord, Codable, Identifiable, Hashable, Se
         }
     }
 
+    /// A trip whose every sample is recording-off. Loaded samples answer first: a value built or
+    /// changed in memory has its samples, and a base copy the triggers' write never reached. Fetched
+    /// without samples, the stored `base.isDataGap` answers (BIG-1062; the sample triggers keep it by
+    /// the same rule). It throws only where neither exists: no samples loaded, and a row nothing has
+    /// computed yet (see `TimelineItemBase.isDataGap`).
     public var isDataGap: Bool {
         get throws {
             guard let samples else {
+                if let stored = base.isDataGap { return stored }
                 throw TimelineError.samplesNotLoaded
             }
 

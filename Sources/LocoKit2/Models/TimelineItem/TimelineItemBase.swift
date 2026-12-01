@@ -39,6 +39,15 @@ public struct TimelineItemBase: FetchableRecord, PersistableRecord, Identifiable
     /// visible day's segment, since HealthKit isn't queried in the background.
     public var healthUpdated: Date?
 
+    /// Whether the item is a data gap: a trip with at least one sample, every one of them recording-off
+    /// (BIG-1062). Kept by the data-gap triggers on `LocomotionSample` (`Database+SampleTriggers.swift`),
+    /// never written from Swift after the insert, so a row read without its samples can still say what
+    /// it is. Read it through `TimelineItem.isDataGap`. nil only where nothing has computed it: a row
+    /// decoded from a backup written before the column existed, until its samples arrive and the
+    /// triggers give it a value, or a database whose `TimelineItemBase.isDataGap` migration has not
+    /// landed.
+    public var isDataGap: Bool? = false
+
     public var dateRange: DateInterval? {
         if let startDate, let endDate {
             return DateInterval(start: startDate, end: endDate)
@@ -93,6 +102,7 @@ public struct TimelineItemBase: FetchableRecord, PersistableRecord, Identifiable
         public static let averageHeartRate = Column(CodingKeys.averageHeartRate)
         public static let maxHeartRate = Column(CodingKeys.maxHeartRate)
         public static let healthUpdated = Column(CodingKeys.healthUpdated)
+        public static let isDataGap = Column(CodingKeys.isDataGap)
         public static let previousItemId = Column(CodingKeys.previousItemId)
         public static let nextItemId = Column(CodingKeys.nextItemId)
     }

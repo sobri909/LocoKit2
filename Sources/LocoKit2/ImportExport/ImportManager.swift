@@ -343,6 +343,10 @@ public enum ImportManager {
         var mutableBase = item.base
         mutableBase.previousItemId = nil
         mutableBase.nextItemId = nil
+        // BIG-1062: isDataGap is derived from samples, and the row has none yet. Not a gap, whatever
+        // the backup says (or doesn't: one written before the column has no key); the sample triggers
+        // set it as the samples phase inserts them
+        mutableBase.isDataGap = false
         try mutableBase.insert(db, onConflict: .ignore)
 
         // insert visit (handling missing places)

@@ -30,6 +30,8 @@ public struct TriggerDefinition: Sendable {
     /// statement that fires it, so a migration chain that stalled before the column landed would turn
     /// the launch-time repair, which runs after migrations whether or not they succeeded, into a
     /// recording outage. Columns the table has had since its initial schema needn't be listed.
+    /// A column of another table is written `Table.column` (BIG-1062: the data-gap triggers sit on
+    /// `LocomotionSample` and write `TimelineItemBase.isDataGap`).
     public let requiredColumns: [String]
     /// Everything after `CREATE TRIGGER <name>`: the event clause, WHEN, and BEGIN…END.
     public let body: String
@@ -51,6 +53,10 @@ public enum TriggerFamily: Sendable {
     case lastSaved
     case edges
     case sampleDates
+    /// The sample-side triggers that keep `TimelineItemBase.isDataGap` (BIG-1062). Fresh installs
+    /// create them with `Initial sample triggers`; existing installs with `TimelineItemBase.isDataGap`,
+    /// in the same transaction as the column and its fill.
+    case dataGap
     case rtree
     /// The item→sample disabled cascade plus the sample-side disabled guards
     /// (`disabled_state_auto_sync`, which also DROPPED the item-side check).
@@ -105,7 +111,7 @@ extension Database {
     /// Every trigger LocoKit2's schema carries, by family. Each family's definitions live in the
     /// file named for it (`Database+LastSavedTriggers.swift` etc.); this is the aggregate.
     static let triggerDefinitions: [TriggerDefinition] =
-        lastSavedTriggers + edgeTriggers + sampleDateTriggers + rtreeTriggers
+        lastSavedTriggers + edgeTriggers + sampleDateTriggers + dataGapTriggers + rtreeTriggers
         + disabledSyncTriggers + deletedGuardTriggers
 
     /// Every explicitly created index LocoKit2's schema carries.
@@ -167,10 +173,16 @@ extension Database {
     @discardableResult
     static func createIfColumnsPresent(_ trigger: TriggerDefinition, in db: GRDB.Database) throws -> Bool {
         if !trigger.requiredColumns.isEmpty {
-            let columns = Set(try db.columns(in: trigger.table).map(\.name))
-            let missing = trigger.requiredColumns.filter { !columns.contains($0) }
+            let missing = try trigger.requiredColumns.filter { required in
+                // "column" is a column of the trigger's own table; "Table.column" names another's
+                let parts = required.split(separator: ".", maxSplits: 1).map(String.init)
+                let table = parts.count == 2 ? parts[0] : trigger.table
+                let column = parts.count == 2 ? parts[1] : required
+                guard try db.tableExists(table) else { return true }
+                return try !db.columns(in: table).contains { $0.name == column }
+            }
             if !missing.isEmpty {
-                Log.error("schema: not creating \(trigger.name) until \(trigger.table) has \(missing.joined(separator: ", ")) (its migration hasn't landed)", subsystem: .database)
+                Log.error("schema: not creating \(trigger.name) until \(missing.joined(separator: ", ")) exists (on \(trigger.table) unless a table is named; its migration hasn't landed)", subsystem: .database)
                 return false
             }
         }

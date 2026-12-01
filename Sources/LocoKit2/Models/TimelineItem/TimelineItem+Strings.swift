@@ -65,10 +65,12 @@ extension TimelineItem {
             }
         }
 
-        // trips need samples only for the isDataGap check. Strict `title` lets that
-        // throw (→ "Error") when samples are absent — error is information, it catches
-        // load bugs (BIG-228). sampleFreeTitle skips the gate, since its callers
-        // deliberately omit samples (and the current item is never a data gap).
+        // trips need isDataGap, which is answered from loaded samples or, without them,
+        // from the stored column (BIG-1062). Strict `title` lets it throw (→ "Error")
+        // where neither exists — error is information (BIG-228); before the column that
+        // was every sample-free trip, now only a row whose value nothing has computed.
+        // sampleFreeTitle still skips the gate, since its callers deliberately omit
+        // samples (and the current item is never a data gap).
         do {
             if requireSamplesForTrips || samples != nil {
                 if try isDataGap {

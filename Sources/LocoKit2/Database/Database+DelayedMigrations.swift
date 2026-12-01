@@ -327,5 +327,35 @@ extension Database {
                 table.add(column: "healthUpdated", .datetime)
             }
         }
+
+        // BIG-1062: `isDataGap` stored on the item (a trip whose every sample is recording-off), so a
+        // row read without its samples can say whether it is a gap. Three steps in this one
+        // transaction, so no install ever holds the column without its values or its values without
+        // their keepers:
+        //   1. the column, nullable with DEFAULT 0. SQLite gives every existing row the default
+        //      without rewriting it, so no item's lastSaved is re-stamped (which would re-export
+        //      every item at the next backup);
+        //   2. the fill, which marks the rows the rule calls gaps and writes no other row;
+        //   3. the sample triggers that keep it from here on (registry entries, the data-gap family;
+        //      the launch-time repair would also create them, a moment later and outside this
+        //      transaction).
+        // The fill is the cost: an index seek and usually one sample row per trip, about seven
+        // seconds cold on a 4.3 GB database (measured on the fleet's Mac mini; phones unmeasured).
+        // foreignKeyChecks: .immediate — a column add, nothing dropped or renamed. Not wrapped in
+        // try?: a failure here is real and must leave the migration unrecorded, to run again whole
+        // at the next launch (BIG-792). Until it lands, rows decode with a nil isDataGap and
+        // `TimelineItem.isDataGap` answers from samples alone, as it always has.
+        migrator.registerMigration("TimelineItemBase.isDataGap", foreignKeyChecks: .immediate) { db in
+            let columns = try db.columns(in: "TimelineItemBase").map(\.name)
+            if !columns.contains("isDataGap") {
+                try db.alter(table: "TimelineItemBase") { table in
+                    table.add(column: "isDataGap", .boolean).defaults(to: false)
+                }
+            }
+            let started = Date()
+            let marked = try Database.fillDataGapFlags(in: db)
+            Log.info("TimelineItemBase.isDataGap: fill wrote \(marked) row(s) in \(String(format: "%.1f", Date().timeIntervalSince(started))) s", subsystem: .database)
+            try Database.createTriggers(family: .dataGap, in: db)
+        }
     }
 }

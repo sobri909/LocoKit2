@@ -104,6 +104,7 @@ extension Database {
                 table.column("averageHeartRate", .double)
                 table.column("maxHeartRate", .double)
                 table.column("healthUpdated", .datetime)  // BIG-963; existing installs: TimelineItemBase.healthUpdated
+                table.column("isDataGap", .boolean).defaults(to: false)  // BIG-1062; existing installs: TimelineItemBase.isDataGap
             }
 
             try db.create(
