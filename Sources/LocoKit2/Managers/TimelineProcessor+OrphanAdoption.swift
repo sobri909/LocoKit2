@@ -37,7 +37,7 @@ extension TimelineProcessor {
                     WHERE deleted = 0
                     AND disabled = 0
                     AND startDate <= LocomotionSample.date
-                    AND endDate >= LocomotionSample.date
+                    AND endDate >= LocomotionSample.date AND isDataGap IS NOT 1
                 )
                 """) ?? 0
         }
@@ -54,7 +54,15 @@ extension TimelineProcessor {
         // one enabled orphan exists this UPDATE also re-homes the ~17k disabled
         // LocoKit1-era orphans into whatever disabled items span them (224 in one
         // GPX-removal pass on a real device copy, BIG-746) — samples LocoKit1 orphaned
-        // on purpose and that are meant to stay put
+        // on purpose and that are meant to stay put.
+        //
+        // Never into a data gap (BIG-1058; `isDataGap IS NOT 1` here and in the count above). A gap's
+        // range says nothing was recorded there, so a sample dated inside it is not the gap's; and one
+        // recording-on sample adopted into a gap stopped it being a gap by its samples while it kept
+        // the gap's whole range, which made it a container that edge healing's containment move would
+        // then empty other items into. Such an orphan gets an item of its own in step 2. A NULL
+        // `isDataGap` (a row the one-time fill has not reached, BIG-1062) is treated as not a gap, which
+        // is what this did for every row before the column existed.
         if adoptableCount > 0 {
             let adopted = try await Database.pool.write { db -> Int in
                 try db.execute(sql: """
@@ -64,7 +72,7 @@ extension TimelineProcessor {
                         WHERE deleted = 0
                         AND disabled = 0
                         AND startDate <= LocomotionSample.date
-                        AND endDate >= LocomotionSample.date
+                        AND endDate >= LocomotionSample.date AND isDataGap IS NOT 1
                         LIMIT 1
                     )
                     WHERE timelineItemId IS NULL
@@ -74,7 +82,7 @@ extension TimelineProcessor {
                         WHERE deleted = 0
                         AND disabled = 0
                         AND startDate <= LocomotionSample.date
-                        AND endDate >= LocomotionSample.date
+                        AND endDate >= LocomotionSample.date AND isDataGap IS NOT 1
                     )
                     """)
                 return db.changesCount

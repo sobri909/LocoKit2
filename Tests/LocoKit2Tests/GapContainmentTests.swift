@@ -382,6 +382,36 @@ final class GapContainmentTests: XCTestCase {
         XCTAssertEqual(afterEdges.next, staged.later)
     }
 
+    // MARK: - 4. what orphan adoption may adopt into
+
+    /// An enabled orphan dated inside a data gap is not adopted into the gap: it gets an item of its
+    /// own, and the gap stays a gap by its samples.
+    func testAnOrphanInsideADataGapIsNotAdoptedIntoIt() async throws {
+        let start = TimelineTestFixtures.freshWindow()
+        let (gapId, orphanId) = try await Database.pool.write { db in
+            let gap = try TimelineTestFixtures.makeDataGap(start: start, duration: 3 * 3600, at: Self.coordinate, db: db)
+            let date = start.addingTimeInterval(3600)
+            let location = CLLocation(
+                coordinate: Self.coordinate, altitude: 10, horizontalAccuracy: 10, verticalAccuracy: 10,
+                course: 0, speed: 0, timestamp: date
+            )
+            let orphan = LocomotionSample(date: date, movingState: .stationary, recordingState: .recording, location: location)
+            try orphan.insert(db)
+            return (gap.id, orphan.id)
+        }
+
+        try await TimelineProcessor.adoptOrphanedSamples()
+
+        let home = try await Database.pool.read { db in
+            try LocomotionSample.fetchOne(db, key: orphanId)?.timelineItemId
+        }
+        XCTAssertNotNil(home, "the orphan is given an item")
+        XCTAssertNotEqual(home, gapId, "and it is not the gap")
+        let gap = try await Self.item(gapId)
+        XCTAssertEqual(gap.samples?.count, 2, "the gap still holds only its two samples")
+        XCTAssertTrue(try gap.isDataGap, "and is still a gap")
+    }
+
     // MARK: - Helpers
 
     /// The stored cycle: imported → after → gap → imported, the gap written from `after` back to
