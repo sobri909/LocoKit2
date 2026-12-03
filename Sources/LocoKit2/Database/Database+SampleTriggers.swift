@@ -228,18 +228,6 @@ extension Database {
             """),
     ]
 
-    /// Gives `isDataGap` to rows that existed before the triggers did: marks every item the rule
-    /// calls a gap, and clears a mark the rule no longer supports. Rows already right are not written,
-    /// so only the gaps' `lastSaved` moves. One index seek and, for most trips, one sample row per
-    /// trip: about seven seconds cold on a 4.3 GB database with 31,000 trips (a Mac mini, BIG-1062).
-    static func fillDataGapFlags(in db: GRDB.Database) throws -> Int {
-        try db.execute(sql: """
-            UPDATE TimelineItemBase SET isDataGap = \(isDataGapRule(itemId: "TimelineItemBase.id"))
-            WHERE isDataGap IS NOT \(isDataGapRule(itemId: "TimelineItemBase.id"))
-            """)
-        return db.changesCount
-    }
-
     // MARK: - Disabled state: item→sample cascade + sample-side guards
 
     /// The regime since `disabled_state_auto_sync`: the item side CASCADES (never aborts) and the

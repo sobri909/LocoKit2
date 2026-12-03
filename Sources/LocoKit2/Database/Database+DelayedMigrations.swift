@@ -329,37 +329,30 @@ extension Database {
         }
 
         // BIG-1062: `isDataGap` stored on the item (a trip whose every sample is recording-off), so a
-        // row read without its samples can say whether it is a gap. Three steps in this one
-        // transaction, so no install ever holds the column without its values or its values without
-        // their keepers:
-        //   1. the column, nullable with DEFAULT 0. SQLite gives every existing row the default
-        //      without rewriting it, so no item's lastSaved is re-stamped (which would re-export
-        //      every item at the next backup);
-        //   2. the fill, which marks the rows the rule calls gaps and writes no other row;
-        //   3. the sample triggers that keep it from here on (registry entries, the data-gap family;
-        //      the launch-time repair would also create them, a moment later and outside this
-        //      transaction).
-        // The fill is the cost: an index seek and usually one sample row per trip, about seven
-        // seconds cold on a 4.3 GB database (measured on the fleet's Mac mini; phones unmeasured).
-        // foreignKeyChecks: .immediate — a column add, nothing dropped or renamed. Not wrapped in
-        // try?: a failure here is real and must leave the migration unrecorded, to run again whole
-        // at the next launch (BIG-792). Until it lands, READS still work (rows decode with a nil
-        // isDataGap and `TimelineItem.isDataGap` answers from samples alone), but every INSERT of
-        // an item row fails: GRDB's insert names every column of the record, this one included. The
-        // same is true of any column-add migration that has not landed; what is different here is
-        // that this one also reads the samples index, so it can fail where a bare ALTER would not,
-        // and a migration that throws also holds back every migration registered after it. The
-        // review's lean (on the ticket) is to move the fill out of the migration for that reason.
+        // row read without its samples can say whether it is a gap. This adds the column and the
+        // sample triggers that keep it, and nothing else:
+        //   - the column has no default, so every existing row reads NULL, which means what it says:
+        //     nothing has computed it. `TimelineItem.isDataGap` throws for such a row without samples,
+        //     as it did before the column existed. No row is rewritten;
+        //   - the triggers (registry entries, the data-gap family) are created here, in the column's
+        //     own transaction, and not left to the launch-time repair a moment later: from the first
+        //     insert that stores a value there has to be something keeping it;
+        //   - the values for existing rows come from `Database.fillMissingDataGapFlags()`, which is
+        //     NOT a migration (see `Database+DataGapFill.swift` for why) and is run by the app after
+        //     the schema repair.
+        // foreignKeyChecks: .immediate, since nothing is dropped or renamed. Not wrapped in try?: it only
+        // runs where the column is missing, so a failure there is real and must leave the migration
+        // unrecorded (BIG-792). Until it lands, reads still work (rows decode with a nil isDataGap) but
+        // every INSERT of an item row fails, because GRDB's insert names every column of the record.
+        // That is true of any column-add migration, and is the reason this one does only what a
+        // column add needs: an ALTER and four sqlite_master writes.
         migrator.registerMigration("TimelineItemBase.isDataGap", foreignKeyChecks: .immediate) { db in
             let columns = try db.columns(in: "TimelineItemBase").map(\.name)
             if !columns.contains("isDataGap") {
                 try db.alter(table: "TimelineItemBase") { table in
-                    table.add(column: "isDataGap", .boolean).defaults(to: false)
+                    table.add(column: "isDataGap", .boolean)
                 }
             }
-            let started = Date()
-            let marked = try Database.fillDataGapFlags(in: db)
-            Log.info("TimelineItemBase.isDataGap: fill wrote \(marked) row(s) in \(String(format: "%.1f", Date().timeIntervalSince(started))) s", subsystem: .database)
             try Database.createTriggers(family: .dataGap, in: db)
         }
     }

@@ -55,7 +55,8 @@ public enum TriggerFamily: Sendable {
     case sampleDates
     /// The sample-side triggers that keep `TimelineItemBase.isDataGap` (BIG-1062). Fresh installs
     /// create them with `Initial sample triggers`; existing installs with `TimelineItemBase.isDataGap`,
-    /// in the same transaction as the column and its fill.
+    /// in the same transaction as the column. Existing rows get their values afterwards, from
+    /// `fillMissingDataGapFlags()`.
     case dataGap
     case rtree
     /// The item→sample disabled cascade plus the sample-side disabled guards

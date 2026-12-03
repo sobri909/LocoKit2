@@ -42,10 +42,14 @@ public struct TimelineItemBase: FetchableRecord, PersistableRecord, Identifiable
     /// Whether the item is a data gap: a trip with at least one sample, every one of them recording-off
     /// (BIG-1062). Kept by the data-gap triggers on `LocomotionSample` (`Database+SampleTriggers.swift`),
     /// never written from Swift after the insert, so a row read without its samples can still say what
-    /// it is. Read it through `TimelineItem.isDataGap`. nil only where nothing has computed it: a
-    /// value decoded from a backup written before the column existed (the restore sets false before
-    /// its insert, so that nil is never stored), or a row read from a database whose
-    /// `TimelineItemBase.isDataGap` migration has not landed. No Swift path stores a NULL.
+    /// it is. Read it through `TimelineItem.isDataGap`.
+    ///
+    /// nil means nothing has computed it. Stored, that is a row from before the column existed (or one
+    /// inserted by a build from before it) that `Database.fillMissingDataGapFlags()` has not reached
+    /// yet and none of whose samples has been written since. In memory it is also a value decoded
+    /// from a backup written before the column (the restore sets false before its insert), or a row
+    /// read from a database whose `TimelineItemBase.isDataGap` migration has not landed. A new item
+    /// is inserted false: it has no samples yet, and the triggers take it from there.
     public var isDataGap: Bool? = false
 
     public var dateRange: DateInterval? {

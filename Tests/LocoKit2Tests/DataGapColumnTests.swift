@@ -6,8 +6,8 @@
 //
 //  BIG-1062: `TimelineItemBase.isDataGap`, the stored form of `TimelineItem.isDataGap` (a trip with at
 //  least one sample, every one of them recording-off). The column is kept by four triggers on
-//  `LocomotionSample`, filled once for rows that predate them, and read by the computed property when
-//  an item was fetched without its samples.
+//  `LocomotionSample`, given to rows that predate it by a fill that runs outside the migrator, and read
+//  by the computed property when an item was fetched without its samples.
 
 import XCTest
 import CoreLocation
@@ -309,40 +309,138 @@ final class DataGapColumnTests: XCTestCase {
 
     // MARK: - The fill
 
-    /// The migration's fill on rows that predate the triggers: a gap standing at the column's default
-    /// is marked, a wrong mark is cleared, and a row that is already right is not written at all (its
-    /// lastSaved does not move, so an upgrade does not re-export every item at the next backup).
-    func testTheFillMarksGapsAndWritesNoOtherRow() async throws {
+    private static func rawLastSaved(_ ids: [String], in db: GRDB.Database) throws -> [String: DatabaseValue] {
+        var saved: [String: DatabaseValue] = [:]
+        for row in try Row.fetchAll(db, TimelineItemBase.filter(keys: ids).select(TimelineItemBase.Columns.id, TimelineItemBase.Columns.lastSaved)) {
+            saved[row["id"]] = row["lastSaved"]
+        }
+        return saved
+    }
+
+    /// The fill on rows as an upgrade finds them, with no value: each gets the rule's answer, in more
+    /// than one chunk, and no row's lastSaved moves (a stamp would re-export every item at the next
+    /// backup and mark every exported day dirty). A row that already has a value is not the fill's to
+    /// touch, right or wrong: values are the triggers' to keep.
+    func testTheFillGivesRowsWithNoValueOneAndMovesNoLastSaved() async throws {
         let window = TimelineTestFixtures.freshWindow()
-        let (gapId, tripId, wrongId) = try await Database.pool.write { db in
+        let (gapId, tripId, visitId, wrongId) = try await Database.pool.write { db in
             let gap = try TimelineTestFixtures.makeDataGap(start: window, duration: 3600, at: Self.here, db: db)
             let trip = try TimelineTestFixtures.makeItem(isVisit: false, start: window.addingTimeInterval(7200), count: 3, at: Self.here, db: db)
-            let wrong = try TimelineTestFixtures.makeItem(isVisit: false, start: window.addingTimeInterval(14400), count: 3, at: Self.here, db: db)
-            return (gap.id, trip.id, wrong.id)
+            let visit = try TimelineTestFixtures.makeItem(isVisit: true, start: window.addingTimeInterval(14400), count: 3, at: Self.here, db: db)
+            let wrong = try TimelineTestFixtures.makeItem(isVisit: false, start: window.addingTimeInterval(21600), count: 3, at: Self.here, db: db)
+            return (gap.id, trip.id, visit.id, wrong.id)
         }
-        // put the rows where an upgrade finds them: the gap at the default, and one trip wrongly marked
+        let ids = [gapId, tripId, visitId, wrongId]
         try await Database.pool.write { db in
-            _ = try TimelineItemBase.filter(key: gapId).updateAll(db, TimelineItemBase.Columns.isDataGap.set(to: false))
+            _ = try TimelineItemBase.filter(keys: [gapId, tripId, visitId]).updateAll(db, TimelineItemBase.Columns.isDataGap.set(to: nil))
             _ = try TimelineItemBase.filter(key: wrongId).updateAll(db, TimelineItemBase.Columns.isDataGap.set(to: true))
         }
-        let tripSavedBefore = try await Self.lastSaved(tripId)
-        // lastSaved is stamped to the second by CURRENT_TIMESTAMP; make a re-stamp visible
+        let savedBefore = try await Database.pool.read { db in try Self.rawLastSaved(ids, in: db) }
+        XCTAssertEqual(savedBefore.count, 4, "staging: four rows")
+        // lastSaved is stamped to the second by CURRENT_TIMESTAMP; make a stamp left behind visible
         try await Task.sleep(for: .seconds(1.2))
 
-        let written = try await Database.pool.write { db in try Database.fillDataGapFlags(in: db) }
+        let result = await Database.highlander.fillMissingDataGapFlags(chunkSize: 2)
 
-        XCTAssertGreaterThanOrEqual(written, 2, "the gap and the wrongly marked trip are written (other tests' rows may add to the count)")
+        XCTAssertNil(result.stopped)
+        XCTAssertGreaterThanOrEqual(result.rows, 3, "the three rows with no value (other tests' rows may add to the count)")
+        XCTAssertGreaterThanOrEqual(result.gaps, 1)
+        XCTAssertGreaterThanOrEqual(result.chunks, 2, "three rows at two a chunk")
         let filledGap = try await Self.stored(gapId)
-        let filledWrong = try await Self.stored(wrongId)
         let filledTrip = try await Self.stored(tripId)
-        XCTAssertEqual(filledGap, true, "the fill marks a gap that stood at the default")
-        XCTAssertEqual(filledWrong, false, "and clears a mark the rule does not support")
+        let filledVisit = try await Self.stored(visitId)
+        let leftAlone = try await Self.stored(wrongId)
+        XCTAssertEqual(filledGap, true)
         XCTAssertEqual(filledTrip, false)
-        let tripSavedAfter = try await Self.lastSaved(tripId)
-        XCTAssertEqual(tripSavedAfter, tripSavedBefore, "a row that was already right is not written")
+        XCTAssertEqual(filledVisit, false)
+        XCTAssertEqual(leftAlone, true, "a row with a value is not the fill's to write, even a wrong one")
+        let savedAfter = try await Database.pool.read { db in try Self.rawLastSaved(ids, in: db) }
+        XCTAssertEqual(savedAfter, savedBefore, "no lastSaved moved")
 
-        let secondRun = try await Database.pool.write { db in try Database.fillDataGapFlags(in: db) }
-        XCTAssertEqual(secondRun, 0, "run again, the fill finds nothing to write")
+        let again = await Database.highlander.fillMissingDataGapFlags(chunkSize: 2)
+        XCTAssertEqual(again, Database.DataGapFillResult(), "run again, the fill finds nothing to write")
+
+        // leave the staged wrong row right
+        try await Database.pool.write { db in
+            _ = try TimelineItemBase.filter(key: wrongId).updateAll(db, TimelineItemBase.Columns.isDataGap.set(to: false))
+        }
+    }
+
+    /// A value written with no trigger to keep it would go stale and never be revisited (the fill only
+    /// looks at rows with no value), so the fill does not run until all four triggers exist.
+    func testTheFillRefusesWhileATriggerIsMissing() async throws {
+        let dropped = try XCTUnwrap(Database.dataGapTriggers.first).name
+        let tripId = try await Self.insertEmptyTrip(isDataGap: nil)
+        try await Database.pool.write { db in try db.execute(sql: "DROP TRIGGER IF EXISTS \(dropped)") }
+
+        let result = await Database.highlander.fillMissingDataGapFlags()
+
+        // put the trigger back before any assertion can fail and leave the test database without it
+        try await Database.pool.write { db in try Database.createMissingTriggers(in: db) }
+        XCTAssertEqual(result.rows, 0)
+        XCTAssertNotNil(result.stopped)
+        XCTAssertTrue(result.stopped?.contains(dropped) == true, "the reason names the missing trigger")
+        let stillNone = try await Self.stored(tripId)
+        XCTAssertNil(stillNone, "the row keeps no value until the fill can run")
+    }
+
+    /// The migration and the fill whole, on a throwaway database taken back to before the column: the
+    /// migration adds a column with no default (every existing row NULL, no row rewritten) and the four
+    /// triggers; the fill then gives each row its value in chunks and moves no lastSaved; and an item
+    /// made afterwards is kept by the triggers.
+    func testTheMigrationThenTheFillOnADatabaseFromBeforeTheColumn() throws {
+        let queue = try DatabaseQueue()
+        let migrator = Database.highlander.migrator
+        try migrator.migrate(queue)
+
+        let window = Date(timeIntervalSince1970: 1_600_000_000)
+        let (gapId, tripId, visitId) = try queue.write { db in
+            let gap = try TimelineTestFixtures.makeDataGap(start: window, duration: 3600, at: Self.here, db: db)
+            let trip = try TimelineTestFixtures.makeItem(isVisit: false, start: window.addingTimeInterval(7200), count: 3, at: Self.here, db: db)
+            let visit = try TimelineTestFixtures.makeItem(isVisit: true, start: window.addingTimeInterval(14400), count: 3, at: Self.here, db: db)
+            return (gap.id, trip.id, visit.id)
+        }
+        let ids = [gapId, tripId, visitId]
+        // back to before the column: its triggers, the column, and the migration's record
+        try queue.write { db in
+            for trigger in Database.dataGapTriggers { try db.execute(sql: "DROP TRIGGER \(trigger.name)") }
+            try db.execute(sql: "ALTER TABLE TimelineItemBase DROP COLUMN isDataGap")
+            try db.execute(sql: "DELETE FROM grdb_migrations WHERE identifier = 'TimelineItemBase.isDataGap'")
+        }
+        let savedBefore = try queue.read { db in
+            XCTAssertFalse(try db.columns(in: "TimelineItemBase").contains { $0.name == "isDataGap" }, "staging: no column")
+            XCTAssertNotNil(try Database.dataGapFillPrerequisitesMissing(in: db), "the fill refuses a database without the column")
+            return try Self.rawLastSaved(ids, in: db)
+        }
+        Thread.sleep(forTimeInterval: 1.2)  // so a lastSaved stamp would be visible (second precision)
+
+        try migrator.migrate(queue)
+
+        try queue.read { db in
+            let column = try XCTUnwrap(try Row.fetchOne(db, sql: "SELECT dflt_value FROM pragma_table_info('TimelineItemBase') WHERE name = 'isDataGap'"), "the migration adds the column")
+            XCTAssertTrue((column["dflt_value"] as DatabaseValue).isNull, "with no default")
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM TimelineItemBase WHERE isDataGap IS NOT NULL"), 0, "so every existing row has no value")
+            XCTAssertNil(try Database.dataGapFillPrerequisitesMissing(in: db), "and the four triggers, so the fill may run")
+            XCTAssertEqual(try Self.rawLastSaved(ids, in: db), savedBefore, "the migration rewrote no row")
+        }
+
+        let first = try XCTUnwrap(try queue.write { db in try Database.fillDataGapFlagsChunk(in: db, afterRowID: 0, limit: 2) })
+        let second = try XCTUnwrap(try queue.write { db in try Database.fillDataGapFlagsChunk(in: db, afterRowID: first.lastRowID, limit: 2) })
+        let third = try queue.write { db in try Database.fillDataGapFlagsChunk(in: db, afterRowID: second.lastRowID, limit: 2) }
+        XCTAssertEqual(first.rows, 2)
+        XCTAssertEqual(second.rows, 1)
+        XCTAssertNil(third, "nothing left")
+        XCTAssertEqual(first.gaps + second.gaps, 1)
+
+        try queue.write { db in
+            XCTAssertEqual(try TimelineItemBase.fetchOne(db, key: gapId)?.isDataGap, true)
+            XCTAssertEqual(try TimelineItemBase.fetchOne(db, key: tripId)?.isDataGap, false)
+            XCTAssertEqual(try TimelineItemBase.fetchOne(db, key: visitId)?.isDataGap, false)
+            XCTAssertEqual(try Self.rawLastSaved(ids, in: db), savedBefore, "the fill moved no lastSaved")
+
+            let later = try TimelineTestFixtures.makeDataGap(start: window.addingTimeInterval(86400), duration: 3600, at: Self.here, db: db)
+            XCTAssertEqual(try TimelineItemBase.fetchOne(db, key: later.id)?.isDataGap, true, "a gap made after the migration is kept by the triggers")
+        }
     }
 
     // MARK: - The reader
@@ -384,8 +482,10 @@ final class DataGapColumnTests: XCTestCase {
         let withSamples = try await XCTUnwrapAsync(try await TimelineItem.fetchItem(itemId: gapId, includeSamples: true))
         XCTAssertEqual(withSamples.base.isDataGap, false, "staging: the stored value says not a gap")
         XCTAssertTrue(try withSamples.isDataGap, "the loaded samples say gap, and they answer")
-        // leave the row right for any later fill-count assertion
-        try await Database.pool.write { db in _ = try Database.fillDataGapFlags(in: db) }
+        // leave the row right
+        try await Database.pool.write { db in
+            _ = try TimelineItemBase.filter(key: gapId).updateAll(db, TimelineItemBase.Columns.isDataGap.set(to: true))
+        }
     }
 
     // MARK: - Backups and the registry
@@ -456,7 +556,7 @@ final class DataGapColumnTests: XCTestCase {
                 """)
             let trigger = try XCTUnwrap(Database.dataGapTriggers.first)
             XCTAssertFalse(try Database.createIfColumnsPresent(trigger, in: db), "held while TimelineItemBase has no isDataGap")
-            try db.execute(sql: "ALTER TABLE TimelineItemBase ADD COLUMN isDataGap BOOLEAN DEFAULT 0")
+            try db.execute(sql: "ALTER TABLE TimelineItemBase ADD COLUMN isDataGap BOOLEAN")
             XCTAssertTrue(try Database.createIfColumnsPresent(trigger, in: db), "created once the column exists")
         }
     }
