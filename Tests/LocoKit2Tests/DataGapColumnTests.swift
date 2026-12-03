@@ -384,6 +384,40 @@ final class DataGapColumnTests: XCTestCase {
         XCTAssertNil(stillNone, "the row keeps no value until the fill can run")
     }
 
+    /// A chunk that throws must not hold back the rows after it. Staged with a TEMP trigger on the
+    /// writer's connection that aborts the fill's update of one row; at one row a chunk, the row
+    /// before it and the row after it are both given their values, the poisoned row keeps none, and
+    /// a run after the trigger is gone fills it.
+    func testAFailingChunkIsSteppedOverAndTriedAgainByTheNextRun() async throws {
+        let before = try await Self.insertEmptyTrip(isDataGap: nil)
+        let poisoned = try await Self.insertEmptyTrip(isDataGap: nil)
+        let after = try await Self.insertEmptyTrip(isDataGap: nil)
+        try await Database.pool.write { db in
+            try db.execute(sql: """
+                CREATE TEMP TRIGGER BIG1062_staged_failure BEFORE UPDATE OF isDataGap ON TimelineItemBase
+                WHEN OLD.id = '\(poisoned)' BEGIN SELECT RAISE(ABORT, 'staged failure'); END
+                """)
+        }
+
+        let first = await Database.highlander.fillMissingDataGapFlags(chunkSize: 1)
+
+        try await Database.pool.write { db in try db.execute(sql: "DROP TRIGGER IF EXISTS temp.BIG1062_staged_failure") }
+        XCTAssertEqual(first.failedChunks, 1, "the poisoned row's chunk")
+        XCTAssertNil(first.stopped, "one failed chunk does not stop the run")
+        let filledBefore = try await Self.stored(before)
+        let leftOut = try await Self.stored(poisoned)
+        let filledAfter = try await Self.stored(after)
+        XCTAssertEqual(filledBefore, false)
+        XCTAssertNil(leftOut, "the failed chunk's row keeps no value")
+        XCTAssertEqual(filledAfter, false, "and the row after it was still reached")
+
+        let second = await Database.highlander.fillMissingDataGapFlags(chunkSize: 1)
+        XCTAssertEqual(second.failedChunks, 0)
+        XCTAssertGreaterThanOrEqual(second.rows, 1)
+        let nowFilled = try await Self.stored(poisoned)
+        XCTAssertEqual(nowFilled, false, "the next run takes it up")
+    }
+
     /// The migration and the fill whole, on a throwaway database taken back to before the column: the
     /// migration adds a column with no default (every existing row NULL, no row rewritten) and the four
     /// triggers; the fill then gives each row its value in chunks and moves no lastSaved; and an item
