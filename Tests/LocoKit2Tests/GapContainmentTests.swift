@@ -218,17 +218,10 @@ final class GapContainmentTests: XCTestCase {
     /// on their equal end dates, so it is not asserted.)
     func testTheStoredCycleNoLongerCostsTheVisit() async throws {
         let staged = try await Self.stageImportAfterALongGap()
-        guard let visit = try await TimelineItem.fetchItem(itemId: staged.after, includeSamples: false),
-              let trip = try await TimelineItem.fetchItem(itemId: staged.imported, includeSamples: false) else {
-            return XCTFail("staging: items not found")
-        }
-        let written = try await TimelineProcessor.createDataGapItem(between: visit, and: trip)
-        XCTAssertTrue(written, "staging: the wrong-way gap is written")
-        try await Database.pool.write { db in
-            try TimelineTestFixtures.link(db, staged.imported, staged.after)
-        }
+        // staged from fixtures: `createDataGapItem` no longer writes a gap the wrong way round
+        let gapId = try await Self.stageWrongWayGap(staged)
         let visitEdges = try await Self.edges(of: staged.after)
-        let gapId = try XCTUnwrap(visitEdges.next, "staging: the visit's next edge is the gap")
+        XCTAssertEqual(visitEdges.next, gapId, "staging: the visit's next edge is the gap")
         let tripEdges = try await Self.edges(of: staged.imported)
         XCTAssertEqual(tripEdges.previous, gapId, "staging: the trip's previous edge is the gap")
         XCTAssertEqual(tripEdges.next, staged.after, "staging: the trip's next edge is the visit")
