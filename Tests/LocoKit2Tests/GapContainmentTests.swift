@@ -264,11 +264,12 @@ final class GapContainmentTests: XCTestCase {
         XCTAssertNil(reason(previous: range(50, 115), next: range(185, 250)), "and so is the threshold exactly")
         XCTAssertNil(reason(previous: nil, next: nil), "no neighbours, nothing to compare")
 
-        XCTAssertNotNil(reason(previous: range(50, 116), next: nil), "starts 16 minutes before its previous item ends")
-        XCTAssertNotNil(reason(previous: nil, next: range(184, 250)), "ends 16 minutes after its next item starts")
-        XCTAssertNotNil(reason(previous: range(101, 105), next: nil), "covers a short previous item")
-        XCTAssertNotNil(reason(previous: nil, next: range(195, 199)), "covers a short next item")
-        XCTAssertNotNil(reason(previous: range(160, 200), next: range(100, 140)), "written the wrong way round: both neighbours inside it")
+        XCTAssertEqual(reason(previous: range(50, 116), next: nil), "starts 960 s before its previous item ends")
+        XCTAssertEqual(reason(previous: nil, next: range(184, 250)), "ends 960 s after its next item starts")
+        XCTAssertEqual(reason(previous: range(101, 105), next: nil), "covers its previous item", "a short previous item inside it")
+        XCTAssertEqual(reason(previous: nil, next: range(195, 199)), "covers its next item", "a short next item inside it")
+        XCTAssertEqual(reason(previous: range(160, 200), next: range(100, 140)), "starts 6000 s before its previous item ends",
+                       "written the wrong way round: both neighbours inside it, and the previous one is tested first")
     }
 
     /// The stored cycle again (trip → visit → gap → trip), healed from the gap: the gap goes, with its
@@ -298,7 +299,6 @@ final class GapContainmentTests: XCTestCase {
 
         let importedEdges = try await Self.edges(of: staged.imported)
         let newGapId = try XCTUnwrap(importedEdges.previous, "the imported trip has a previous item again")
-        XCTAssertNotEqual(newGapId, gapId)
         let newGap = try await Self.item(newGapId)
         XCTAssertTrue(try newGap.isDataGap, "a data gap")
         XCTAssertEqual(newGap.base.previousItemId, staged.before, "after the item before the import")
@@ -330,6 +330,7 @@ final class GapContainmentTests: XCTestCase {
     }
 
     /// A locked gap is never deleted, wherever it sits (an import's own gap is the importer's business).
+    /// The lock is read in one place, inside the write.
     func testALockedWrongWayGapIsLeftAlone() async throws {
         let staged = try await Self.stageImportAfterALongGap()
         let gapId = try await Self.stageWrongWayGap(staged)
@@ -343,6 +344,31 @@ final class GapContainmentTests: XCTestCase {
         let gap = try await Self.item(gapId)
         XCTAssertFalse(gap.deleted, "the locked gap is kept")
         XCTAssertEqual(gap.samples?.count, 2, "with its two samples")
+    }
+
+    /// A gap with a confirmed activity type on a sample carries the user's instruction to the processor,
+    /// and deleting its samples would delete that. It is left alone too, misplaced or not, and that
+    /// means exactly as stored: its edges, the wrong-way cycle among them, stay as they are.
+    func testAConfirmedWrongWayGapIsLeftAlone() async throws {
+        let staged = try await Self.stageImportAfterALongGap()
+        let gapId = try await Self.stageWrongWayGap(staged)
+        let confirmedId = try await Database.pool.write { db in
+            guard var sample = try LocomotionSample
+                .filter(LocomotionSample.Columns.timelineItemId == gapId)
+                .order(LocomotionSample.Columns.date)
+                .fetchOne(db) else { throw TimelineError.itemNotFound }
+            try sample.updateChanges(db) { $0.confirmedActivityType = .walking }
+            return sample.id
+        }
+
+        try await TimelineProcessor.healEdges(itemId: gapId)
+
+        let gap = try await Self.item(gapId)
+        XCTAssertFalse(gap.deleted, "the confirmed gap is kept")
+        XCTAssertEqual(gap.samples?.count, 2, "with its two samples")
+        XCTAssertEqual(gap.samples?.first { $0.id == confirmedId }?.confirmedActivityType, .walking, "and the confirmation")
+        XCTAssertEqual(gap.base.previousItemId, staged.after, "its stored edges are untouched: still after the visit")
+        XCTAssertEqual(gap.base.nextItemId, staged.imported, "and still leading back to the import")
     }
 
     /// What the two earlier fixes leave behind once a pass has run over the stored cycle: one gap from
@@ -412,25 +438,91 @@ final class GapContainmentTests: XCTestCase {
         XCTAssertTrue(try gap.isDataGap, "and is still a gap")
     }
 
+    /// A recording-off orphan inside a data gap does go into the gap, which stays a gap with it. Turned
+    /// away, it would be given a one-sample item of its own, itself gap-shaped.
+    func testARecordingOffOrphanInsideADataGapJoinsIt() async throws {
+        let start = TimelineTestFixtures.freshWindow()
+        let (gapId, orphanId) = try await Database.pool.write { db in
+            let gap = try TimelineTestFixtures.makeDataGap(start: start, duration: 3 * 3600, at: Self.coordinate, db: db)
+            let orphan = Self.orphan(at: start.addingTimeInterval(3600), recordingState: .off)
+            try orphan.insert(db)
+            return (gap.id, orphan.id)
+        }
+
+        try await TimelineProcessor.adoptOrphanedSamples()
+
+        let home = try await Database.pool.read { db in
+            try LocomotionSample.fetchOne(db, key: orphanId)?.timelineItemId
+        }
+        XCTAssertEqual(home, gapId, "the recording-off orphan is adopted into the gap")
+        let gap = try await Self.item(gapId)
+        XCTAssertEqual(gap.samples?.count, 3, "which holds it beside its two markers")
+        XCTAssertTrue(try gap.isDataGap, "and is still a gap")
+    }
+
+    /// Rows the one-time fill has not reached have no stored flag (BIG-1062), and the fill runs
+    /// unawaited at launch while adoption runs in startup. With the flag NULL the answer is computed:
+    /// a gap still takes no recorded orphan, and an ordinary item still adopts one.
+    func testAnItemWithNoStoredFlagIsJudgedByItsSamples() async throws {
+        let gapStart = TimelineTestFixtures.freshWindow()
+        let (gapId, gapOrphanId) = try await Database.pool.write { db in
+            let gap = try TimelineTestFixtures.makeDataGap(start: gapStart, duration: 3 * 3600, at: Self.coordinate, db: db)
+            let orphan = Self.orphan(at: gapStart.addingTimeInterval(3600), recordingState: .recording)
+            try orphan.insert(db)
+            return (gap.id, orphan.id)
+        }
+        let visitStart = TimelineTestFixtures.freshWindow()
+        let (visitId, visitOrphanId) = try await Database.pool.write { db in
+            let visit = try TimelineTestFixtures.makeItem(isVisit: true, start: visitStart, count: 10, at: Self.coordinate, db: db)
+            let orphan = Self.orphan(at: visitStart.addingTimeInterval(270), recordingState: .recording)
+            try orphan.insert(db)
+            return (visit.id, orphan.id)
+        }
+        let unflagged = try await Database.pool.write { db -> Int in
+            try TimelineItemBase
+                .filter([gapId, visitId].contains(TimelineItemBase.Columns.id))
+                .updateAll(db, TimelineItemBase.Columns.isDataGap.set(to: nil))
+            return try TimelineItemBase
+                .filter([gapId, visitId].contains(TimelineItemBase.Columns.id))
+                .filter(TimelineItemBase.Columns.isDataGap == nil)
+                .fetchCount(db)
+        }
+        XCTAssertEqual(unflagged, 2, "staging: neither row has a stored flag")
+
+        try await TimelineProcessor.adoptOrphanedSamples()
+
+        let (gapOrphanHome, visitOrphanHome) = try await Database.pool.read { db in
+            (try LocomotionSample.fetchOne(db, key: gapOrphanId)?.timelineItemId,
+             try LocomotionSample.fetchOne(db, key: visitOrphanId)?.timelineItemId)
+        }
+        XCTAssertNotNil(gapOrphanHome, "the orphan inside the gap is given an item")
+        XCTAssertNotEqual(gapOrphanHome, gapId, "and it is not the gap, flag or no flag")
+        XCTAssertEqual(visitOrphanHome, visitId, "the orphan inside the visit is adopted into it, flag or no flag")
+    }
+
     // MARK: - Helpers
+
+    private static func orphan(at date: Date, recordingState: RecordingState) -> LocomotionSample {
+        let location = CLLocation(
+            coordinate: coordinate, altitude: 10, horizontalAccuracy: 10, verticalAccuracy: 10,
+            course: 0, speed: 0, timestamp: date
+        )
+        return LocomotionSample(date: date, movingState: .stationary, recordingState: recordingState, location: location)
+    }
 
     /// The stored cycle: imported → after → gap → imported, the gap written from `after` back to
     /// `imported` as the old nearest-item search wrote it. Returns the gap's id.
     private static func stageWrongWayGap(_ staged: Staged) async throws -> String {
-        guard let visit = try await TimelineItem.fetchItem(itemId: staged.after, includeSamples: false),
-              let trip = try await TimelineItem.fetchItem(itemId: staged.imported, includeSamples: false) else {
-            throw TimelineError.itemNotFound
+        guard let visitEnd = try await item(staged.after).dateRange?.end,
+              let tripStart = try await item(staged.imported).dateRange?.start else {
+            throw TimelineError.invalidItem("staging: date ranges missing")
         }
-        guard try await TimelineProcessor.createDataGapItem(between: visit, and: trip) else {
-            throw TimelineError.invalidItem("staging: the wrong-way gap was not written")
+        // from fixtures: its two markers at the trip's start and the visit's end, linked visit → gap → trip
+        return try await Database.pool.write { db in
+            let gap = try TimelineTestFixtures.makeDataGap(start: tripStart, duration: visitEnd.timeIntervalSince(tripStart), at: coordinate, db: db)
+            try TimelineTestFixtures.link(db, staged.imported, staged.after, gap.id, staged.imported)
+            return gap.id
         }
-        try await Database.pool.write { db in
-            try TimelineTestFixtures.link(db, staged.imported, staged.after)
-        }
-        guard let gapId = try await edges(of: staged.after).next else {
-            throw TimelineError.invalidItem("staging: the visit's next edge is not the gap")
-        }
-        return gapId
     }
 
     private struct Staged {

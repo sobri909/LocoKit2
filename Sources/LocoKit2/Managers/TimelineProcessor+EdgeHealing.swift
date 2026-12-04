@@ -164,74 +164,107 @@ extension TimelineProcessor {
         return nil
     }
 
-    /// Deletes `item`, with its samples, when it is an unlocked data gap that `misplacedGapReason` names,
-    /// then heals the two items it was linked to, so that a gap is written where the recording really
-    /// stopped. Returns true when it deleted the gap.
+    /// Deletes `item`, with its samples, when it is a data gap that `misplacedGapReason` names, then
+    /// heals the two items it was linked to. Returns true when it deleted the gap.
     ///
-    /// Nothing is lost with it: a gap item holds only its recording-off marker samples, and what it says
-    /// (no recording from here to there) is wrong for a range that reaches past its neighbours. The
-    /// deletion clears the neighbours' edges to it (the edge triggers), and since edge heals keep to
-    /// their own side now they cannot write the same gap again.
+    /// What goes with it: every sample the gap holds, all of them recording-off (the two markers edge
+    /// healing wrote it with, and any recording-off sample that has joined it since, by a merge with
+    /// another gap or by orphan adoption). They say only "no recording from here to there", and that is
+    /// wrong for a range that reaches past its neighbours.
     ///
-    /// The gap, its samples and both neighbours are read again inside the write, as `createDataGapItem`
-    /// does (BIG-793): the caller's read is from before a suspension point. Not done here: a gap that has
-    /// already been given another item's samples is no longer a gap by its samples and is left as it is.
+    /// Two kinds of gap are left alone, whatever their range: a locked one (an importer's), and one with
+    /// a confirmed activity type on any sample, since confirming or re-typing a gap is the user's
+    /// instruction to the processor and deleting the samples would delete it. A confirmed gap that lies
+    /// inside an ordinary item is still taken by the containment move, as before, samples and
+    /// confirmation with it. One that does not (written the wrong way round, say) stays exactly as it is
+    /// stored, its edges included: nothing here repairs it, and no such gap has been found in real data.
+    ///
+    /// The deletion clears the neighbours' edges to it (the edge triggers). They are healed at once; a
+    /// heal keeps to its own side now, so it cannot write this gap again. Where the two neighbours
+    /// overlap each other by more than the threshold they are not linked to each other; whether a gap
+    /// may then be written past one of them is `createDataGapItem`'s test.
+    ///
+    /// The samples are deleted outright, because an item cannot be deleted while it holds any. A deleted
+    /// sample leaves no newer `lastSaved` behind, so a backup's file for that week is not rewritten on
+    /// its account and can go on holding the two markers beside an item file that says deleted; the
+    /// restore leaves such samples out (`SampleImportProcessor.processBatch`).
+    ///
+    /// The gap, its samples and both neighbours are read on the database, never taken from the caller's
+    /// item, which is from before a suspension point (BIG-793) and is used only to pass over the items
+    /// that are not gaps. The rule is tried in a read first, since most gaps are where they should be
+    /// and every gap is healed on every pass, and read again inside the write for one the read named.
+    /// Not done here: a gap that has already been given another item's samples is no longer a gap by its
+    /// samples and is left as it is.
     private static func removeMisplacedDataGap(_ item: TimelineItem) async throws -> Bool {
-        guard !item.isVisit, !item.base.locked, item.id != TimelineRecorder.currentItemId,
-              (try? item.isDataGap) == true else {
+        guard !item.isVisit, item.id != TimelineRecorder.currentItemId, (try? item.isDataGap) == true else {
             return false
         }
 
         let threshold = edgeHealingThreshold
+        let gapId = item.id
 
-        typealias Removed = (previousId: String?, nextId: String?, range: DateInterval, reason: String)
-        let removed: Removed? = try await Database.pool.write { db -> Removed? in
-            guard var gap = try TimelineItemBase.fetchOne(db, key: item.id),
-                  !gap.deleted, !gap.disabled, !gap.locked,
-                  let range = gap.dateRange else {
-                return nil
-            }
-            let samples = LocomotionSample.filter(LocomotionSample.Columns.timelineItemId == gap.id)
-            guard try !samples.isEmpty(db),
-                  try samples.filter(LocomotionSample.Columns.recordingState != RecordingState.off.rawValue).isEmpty(db) else {
-                return nil
-            }
+        guard try await Database.pool.read({ db in
+            try misplacedGap(gapId, threshold: threshold, db: db) != nil
+        }) else {
+            return false
+        }
 
-            func liveRange(of id: String?) throws -> DateInterval? {
-                guard let id, let base = try TimelineItemBase.fetchOne(db, key: id),
-                      !base.deleted, !base.disabled else {
-                    return nil
-                }
-                return base.dateRange
-            }
-            let reason = misplacedGapReason(
-                gap: range,
-                previous: try liveRange(of: gap.previousItemId),
-                next: try liveRange(of: gap.nextItemId),
-                threshold: threshold
-            )
-            guard let reason else { return nil }
-
-            let previousId = gap.previousItemId
-            let nextId = gap.nextItemId
+        let removed: MisplacedGap? = try await Database.pool.write { db -> MisplacedGap? in
+            guard let found = try misplacedGap(gapId, threshold: threshold, db: db) else { return nil }
             // an item cannot be deleted while it holds samples (the edge family's BEFORE UPDATE trigger)
-            try samples.deleteAll(db)
+            try LocomotionSample.filter(LocomotionSample.Columns.timelineItemId == gapId).deleteAll(db)
+            var gap = found.base
             try gap.updateChanges(db) {
                 $0.deleted = true
             }
-            return (previousId, nextId, range, reason)
+            return found
         }
 
         guard let removed else { return false }
 
         Log.info("healEdges: data gap \(item.debugShortId) (\(removed.range.start)…\(removed.range.end)) \(removed.reason); deleting it so that its neighbours heal again (BIG-1058)", subsystem: .timeline)
 
-        for neighbourId in [removed.previousId, removed.nextId] {
+        for neighbourId in [removed.base.previousItemId, removed.base.nextItemId] {
             if let neighbourId {
                 try await healEdges(itemId: neighbourId)
             }
         }
         return true
+    }
+
+    private typealias MisplacedGap = (base: TimelineItemBase, range: DateInterval, reason: String)
+
+    /// The stored row `gapId`, when it is a live, enabled, unlocked data gap with no confirmed sample
+    /// that `misplacedGapReason` names against its linked neighbours as they are stored now.
+    private nonisolated static func misplacedGap(_ gapId: String, threshold: TimeInterval, db: GRDB.Database) throws -> MisplacedGap? {
+        guard let gap = try TimelineItemBase.fetchOne(db, key: gapId),
+              !gap.deleted, !gap.disabled, !gap.locked, !gap.isVisit,
+              let range = gap.dateRange else {
+            return nil
+        }
+        let samples = LocomotionSample.filter(LocomotionSample.Columns.timelineItemId == gap.id)
+        guard try !samples.isEmpty(db),
+              try samples.filter(LocomotionSample.Columns.recordingState != RecordingState.off.rawValue).isEmpty(db),
+              try samples.filter(LocomotionSample.Columns.confirmedActivityType != nil).isEmpty(db) else {
+            return nil
+        }
+
+        func liveRange(of id: String?) throws -> DateInterval? {
+            guard let id, let base = try TimelineItemBase.fetchOne(db, key: id),
+                  !base.deleted, !base.disabled else {
+                return nil
+            }
+            return base.dateRange
+        }
+        guard let reason = misplacedGapReason(
+            gap: range,
+            previous: try liveRange(of: gap.previousItemId),
+            next: try liveRange(of: gap.nextItemId),
+            threshold: threshold
+        ) else {
+            return nil
+        }
+        return (gap, range, reason)
     }
 
     private static func healPreviousEdge(of item: TimelineItem) async throws {

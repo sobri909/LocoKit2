@@ -26,8 +26,26 @@ extension TimelineProcessor {
 
         Log.info("Found \(orphanCount) orphaned samples (excluding disabled)", subsystem: .timeline)
 
+        // BIG-1058: which items a sample may be adopted into; a condition on the `TimelineItemBase` row
+        // of each subquery below, with the outer `LocomotionSample` row in scope. A recorded sample is
+        // never adopted into a data gap: the gap's range says nothing was recorded there, so the sample
+        // is not the gap's, and one recording-on sample in a gap stopped it being a gap by its samples
+        // while it kept the gap's whole range, which made it a container that edge healing's
+        // containment move would then empty other items into. Such an orphan gets an item of its own in
+        // step 2. A recording-off sample may still go into a gap, which stays a gap with it; turned
+        // away, it would become a one-sample gap-shaped item of its own. The stored flag is used where
+        // it is set; where it is still NULL (a row the one-time fill has not reached, BIG-1062, which
+        // runs unawaited at launch while this runs in startup) the answer is computed by the triggers'
+        // own rule.
+        let adoptableItem = """
+            (LocomotionSample.recordingState = \(RecordingState.off.rawValue)
+                OR CASE WHEN isDataGap IS NULL
+                    THEN NOT \(Database.isDataGapRule(itemId: "TimelineItemBase.id"))
+                    ELSE isDataGap = 0 END)
+            """
+
         // count how many can be adopted into existing items
-        let adoptableCount = try await Database.pool.read { db in
+        let adoptableCount = try await Database.pool.read { [adoptableItem] db in
             try Int.fetchOne(db, sql: """
                 SELECT COUNT(*) FROM LocomotionSample
                 WHERE timelineItemId IS NULL
@@ -37,7 +55,8 @@ extension TimelineProcessor {
                     WHERE deleted = 0
                     AND disabled = 0
                     AND startDate <= LocomotionSample.date
-                    AND endDate >= LocomotionSample.date AND isDataGap IS NOT 1
+                    AND endDate >= LocomotionSample.date
+                    AND \(adoptableItem)
                 )
                 """) ?? 0
         }
@@ -56,15 +75,10 @@ extension TimelineProcessor {
         // GPX-removal pass on a real device copy, BIG-746) — samples LocoKit1 orphaned
         // on purpose and that are meant to stay put.
         //
-        // Never into a data gap (BIG-1058; `isDataGap IS NOT 1` here and in the count above). A gap's
-        // range says nothing was recorded there, so a sample dated inside it is not the gap's; and one
-        // recording-on sample adopted into a gap stopped it being a gap by its samples while it kept
-        // the gap's whole range, which made it a container that edge healing's containment move would
-        // then empty other items into. Such an orphan gets an item of its own in step 2. A NULL
-        // `isDataGap` (a row the one-time fill has not reached, BIG-1062) is treated as not a gap, which
-        // is what this did for every row before the column existed.
+        // A recorded sample never goes into a data gap (BIG-1058; `adoptableItem` above, here and in
+        // the count).
         if adoptableCount > 0 {
-            let adopted = try await Database.pool.write { db -> Int in
+            let adopted = try await Database.pool.write { [adoptableItem] db -> Int in
                 try db.execute(sql: """
                     UPDATE LocomotionSample
                     SET timelineItemId = (
@@ -72,7 +86,8 @@ extension TimelineProcessor {
                         WHERE deleted = 0
                         AND disabled = 0
                         AND startDate <= LocomotionSample.date
-                        AND endDate >= LocomotionSample.date AND isDataGap IS NOT 1
+                        AND endDate >= LocomotionSample.date
+                        AND \(adoptableItem)
                         LIMIT 1
                     )
                     WHERE timelineItemId IS NULL
@@ -82,7 +97,8 @@ extension TimelineProcessor {
                         WHERE deleted = 0
                         AND disabled = 0
                         AND startDate <= LocomotionSample.date
-                        AND endDate >= LocomotionSample.date AND isDataGap IS NOT 1
+                        AND endDate >= LocomotionSample.date
+                        AND \(adoptableItem)
                     )
                     """)
                 return db.changesCount
