@@ -20,6 +20,9 @@ public struct SampleBatchResult: Sendable {
     /// importer reports imported-vs-already-present from this; the connection's change count
     /// cannot serve, since triggers inflate it.
     public var insertedCount: Int
+    /// recording-off samples left out because their item is stored as deleted (BIG-1058): the two
+    /// markers of a data gap that was deleted after the backup's week file was last written
+    public var deletedGapMarkerCount: Int
 
     public init() {
         self.orphans = [:]
@@ -28,6 +31,7 @@ public struct SampleBatchResult: Sendable {
         self.scenario1Count = 0
         self.scenario2Count = 0
         self.insertedCount = 0
+        self.deletedGapMarkerCount = 0
     }
 }
 
@@ -44,6 +48,21 @@ public enum SampleImportProcessor {
     ///   - orphanOnlyIfEnabled: If true, only treat samples as orphans if they're not disabled (OldLocoKitImporter behavior)
     ///   - db: Database connection for insertion
     /// - Returns: Batch result with orphans, scenario2 samples, and counts
+    ///
+    /// A sample whose item is stored as deleted is never inserted with that reference (BIG-1058). A
+    /// consistent database holds none, since an item cannot be deleted while it holds samples; a backup
+    /// can, because a week's sample file is rewritten only when one of its samples has been saved again,
+    /// and a sample that was deleted outright leaves nothing to save (edge healing deleting a misplaced
+    /// data gap with its two markers: the item's file then says deleted while the week's file still
+    /// holds the markers). The insert would raise in `LocomotionSample_BEFORE_INSERT_deleted_check`,
+    /// which fails the batch and, in a caller that catches per file, skips the rest of that file. A
+    /// recording-off sample of a deleted item is left out; any other is kept and orphaned, as a sample
+    /// whose item is missing is. The rule goes by the sample's recording state alone: a deleted gap's
+    /// markers are what it is for, and a recording-off sample of any other deleted item is left out too.
+    ///
+    /// In practice this is `ImportManager`'s restore. The two old-app importers pass `validItemIds`
+    /// built from live rows only, so there a deleted item's samples are already orphaned by the check
+    /// above this one, its recording-off samples included, as before.
     public static func processBatch(
         samples: [LocomotionSample],
         validItemIds: Set<String>,
@@ -52,6 +71,12 @@ public enum SampleImportProcessor {
         db: GRDB.Database
     ) throws -> SampleBatchResult {
         var result = SampleBatchResult()
+
+        let referencedItemIds = Set(samples.compactMap(\.timelineItemId))
+        let deletedItemIds: Set<String> = referencedItemIds.isEmpty ? [] : try String.fetchSet(db, TimelineItemBase
+            .select(\.id)
+            .filter { referencedItemIds.contains($0.id) }
+            .filter { $0.deleted == true })
 
         for var sample in samples {
             var scenario2Key: String?
@@ -80,6 +105,20 @@ public enum SampleImportProcessor {
                 }
 
                 // always null the reference for database compliance
+                sample.timelineItemId = nil
+            }
+
+            // BIG-1058: the item is in the database and deleted (see the doc comment)
+            if let deletedItemId = sample.timelineItemId, deletedItemIds.contains(deletedItemId) {
+                if sample.recordingState == .off {
+                    // what a deleted data gap's markers are. Orphaned, one would be given an item of
+                    // its own: the gap back again as a one-sample item
+                    result.deletedGapMarkerCount += 1
+                    continue
+                }
+                if !orphanOnlyIfEnabled || !sample.disabled {
+                    orphanKey = deletedItemId
+                }
                 sample.timelineItemId = nil
             }
 
@@ -115,6 +154,9 @@ public enum SampleImportProcessor {
         }
         if result.scenario1Count > 0 {
             Log.info("Normalized \(result.scenario1Count) samples (scenario 1: item.disabled=true, sample.disabled=false)", subsystem: .importing)
+        }
+        if result.deletedGapMarkerCount > 0 {
+            Log.info("Left out \(result.deletedGapMarkerCount) recording-off samples of deleted items (a deleted data gap's markers, BIG-1058)", subsystem: .importing)
         }
         if result.scenario2Count > 0 {
             Log.info("Collected \(result.scenario2Count) samples for preserved parent creation (scenario 2: item.disabled=false, sample.disabled=true)", subsystem: .importing)

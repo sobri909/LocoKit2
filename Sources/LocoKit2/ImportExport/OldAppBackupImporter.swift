@@ -989,6 +989,7 @@ public enum OldAppBackupImporter {
                 result.scenario1Count += chunkResult.scenario1Count
                 result.scenario2Count += chunkResult.scenario2Count
                 result.insertedCount += chunkResult.insertedCount
+                result.deletedGapMarkerCount += chunkResult.deletedGapMarkerCount
                 result.orphans.merge(chunkResult.orphans) { $0 + $1 }
                 result.scenario2.merge(chunkResult.scenario2) { $0 + $1 }
             }
