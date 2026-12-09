@@ -149,6 +149,7 @@ final class RawLocationsLogTests: XCTestCase {
         XCTAssertEqual(lines[0], RawLocationsLog.header)
         XCTAssertEqual(lines.filter { $0 == RawLocationsLog.header }.count, 1)
         XCTAssertEqual(lines[1], RawLocationsLog.line(for: Self.awkwardFix(at: Self.t0 + 1), recordingState: .recording, deliveredAt: Self.deliveredAt))
+        XCTAssertEqual(lines[2], RawLocationsLog.line(for: Self.awkwardFix(at: Self.t0 + 2), recordingState: .wakeup, deliveredAt: Self.deliveredAt))
         XCTAssertEqual(lines[3], RawLocationsLog.line(for: Self.awkwardFix(at: Self.t0 + 3), recordingState: .sleeping, deliveredAt: Self.deliveredAt))
     }
 
@@ -180,7 +181,7 @@ final class RawLocationsLogTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), [RawLocationsLog.fileName])
     }
 
-    func testAFailedWriteIsTriedAgainLaterAndDoesNotThrow() throws {
+    func testAFailedOpenIsTriedAgainLater() throws {
         // a folder that does not exist: the file cannot be made
         let nowhere = directory.appendingPathComponent("missing").appendingPathComponent(RawLocationsLog.fileName)
         let log = RawLocationsLog(fileURL: nowhere)
@@ -197,6 +198,40 @@ final class RawLocationsLogTests: XCTestCase {
         let lines = try String(contentsOf: nowhere, encoding: .utf8).split(separator: "\n").map(String.init)
         XCTAssertEqual(lines, [RawLocationsLog.header,
                                RawLocationsLog.line(for: Self.awkwardFix(at: Self.t0 + 3), recordingState: .recording, deliveredAt: Self.deliveredAt)])
+    }
+
+    func testARowCutShortDoesNotJoinTheNextRow() throws {
+        // what a kill in the middle of a write leaves: a last row with no line ending
+        let cutShort = "818467201.0,64.1"
+        try Data((RawLocationsLog.header + "\n" + cutShort).utf8).write(to: fileURL)
+
+        RawLocationsLog(fileURL: fileURL).append(Self.awkwardFix(at: Self.t0 + 2), recordingState: .recording, deliveredAt: Self.deliveredAt)
+
+        XCTAssertEqual(try fileLines(), [RawLocationsLog.header, cutShort,
+                                         RawLocationsLog.line(for: Self.awkwardFix(at: Self.t0 + 2), recordingState: .recording, deliveredAt: Self.deliveredAt)])
+    }
+
+    func testAFileThatBeginsWithABlankLineIsSetAsideAndNotDeleted() throws {
+        let odd = "\n" + RawLocationsLog.header + "\n" + RawLocationsLog.line(for: Self.awkwardFix(), recordingState: .recording, deliveredAt: Self.deliveredAt) + "\n"
+        try Data(odd.utf8).write(to: fileURL)
+
+        RawLocationsLog(fileURL: fileURL).append(Self.awkwardFix(at: Self.t0 + 1), recordingState: .recording, deliveredAt: Self.deliveredAt)
+
+        XCTAssertEqual(try fileLines().count, 2)
+        let others = try FileManager.default.contentsOfDirectory(atPath: directory.path).filter { $0 != RawLocationsLog.fileName }
+        XCTAssertEqual(others.count, 1)
+        XCTAssertEqual(try String(contentsOf: directory.appendingPathComponent(try XCTUnwrap(others.first)), encoding: .utf8), odd)
+    }
+
+    func testAFileRemovedUnderTheOpenLogIsStartedAgain() throws {
+        let log = RawLocationsLog(fileURL: fileURL)
+        log.append(Self.awkwardFix(at: Self.t0 + 1), recordingState: .recording, deliveredAt: Self.deliveredAt)
+        try FileManager.default.removeItem(at: fileURL)
+
+        log.append(Self.awkwardFix(at: Self.t0 + 2), recordingState: .recording, deliveredAt: Self.deliveredAt)
+
+        XCTAssertEqual(try fileLines(), [RawLocationsLog.header,
+                                         RawLocationsLog.line(for: Self.awkwardFix(at: Self.t0 + 2), recordingState: .recording, deliveredAt: Self.deliveredAt)])
     }
 
     // MARK: - Through the recording path
@@ -226,5 +261,11 @@ final class RawLocationsLogTests: XCTestCase {
         let lines = try String(contentsOf: realFile, encoding: .utf8).split(separator: "\n").map(String.init)
         XCTAssertEqual(lines, [RawLocationsLog.header, RawLocationsLog.line(for: fix, recordingState: .off, deliveredAt: Self.deliveredAt)])
         XCTAssertEqual(loco.lastRawLocation, lastRawBefore, "the gate refused the fix: the row was written ahead of it")
+
+        // the shared log outlives this test with the file open; with the file gone, the next fix starts it again
+        try FileManager.default.removeItem(at: realFile)
+        await loco.add(location: fix, deliveredAt: Self.deliveredAt)
+        XCTAssertEqual(try String(contentsOf: realFile, encoding: .utf8).split(separator: "\n").map(String.init),
+                       [RawLocationsLog.header, RawLocationsLog.line(for: fix, recordingState: .off, deliveredAt: Self.deliveredAt)])
     }
 }

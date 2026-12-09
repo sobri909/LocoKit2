@@ -413,8 +413,8 @@ public final class LocomotionManager: @unchecked Sendable {
         // BIG-434: the raw log is written here and not in the delegate, ahead of the gate below, so
         // that a row holds the recording state the gate reads for this fix (the delegate hands the
         // fix to a detached task, so other main-actor work, a state change included, can run before
-        // this point) and rows are in the order the gate ran. With the flag off this is one Bool
-        // read and nothing else.
+        // this point) and rows are in the order the gate ran. With the flag off this is the
+        // flag's read and nothing else.
         if recordRawLocations {
             RawLocationsLog.shared.append(location, recordingState: recordingState, deliveredAt: deliveredAt)
         }
