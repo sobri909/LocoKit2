@@ -46,22 +46,31 @@ import CryptoKit
 /// write is logged once and tried again a minute later; the fixes in between are not in the file,
 /// and nothing in the file marks the hole. Nothing here throws into the recording path.
 ///
-/// The drift context (`drift-contexts-<day>.csv`, the same rules): the one thing the intake reads
-/// for a fix that a row does not hold. `applyDriftInflation` is handed a place's drift profile and
-/// centre, or none, and both change as the place is learned, so they cannot be read back from a
-/// later database. A line is written each time the context used for an accepted fix differs from
-/// the last one written, the first one of each day's file and "none" included, keyed by that fix's
-/// time as its row has it. A fix refused at the gate, dropped by the order guard or taken by the
-/// underground regime consults no context and writes nothing here. Limits: through an overlap of
-/// two batches the fix a line is keyed by may not be the first row it applied to; and the standing
-/// context is written again when the rows file is started again, not when only this file is.
+/// A file is not opened while the phone has under 2 GB really free (purgeable space not counted):
+/// that is a failed open like any other, tried again a minute later, so raws stop before a full
+/// disk can reach the database and start again by themselves. It is read at an open, not at each
+/// fix, so a day's file already open is written to its end.
+///
+/// The drift context (`drift-contexts-<day>.csv`, the same rules): what `applyDriftInflation`
+/// reads for a fix that a row does not hold. It is handed a place's drift profile and centre, or
+/// none, and both change as the place is learned, so they cannot be read back from a later
+/// database. (The rest of `add` reads more that no file here holds: the wall clock, the current
+/// item, the app group.) A line is written each time the context used for an accepted fix differs
+/// from the last one written, the first one of each day's file and "none" included, keyed by that
+/// fix's time as its row has it. A fix refused at the gate, dropped by the order guard or taken by
+/// the underground regime consults no context and writes nothing here. Limits: through an overlap
+/// of two batches the fix a line is keyed by may not be the first row it applied to; the standing
+/// context is written again when the rows file is started again, not when only this file is; and
+/// a line whose write fails is written at a later fix and keyed by that one, so a replay applies
+/// the older context to the fixes between, with nothing marking it.
 ///
 /// Removal: nothing here deletes a file except on a receipt. The pull tool on the laptop
 /// (`tools/pull-raw-locations` in ArcFamily) copies the closed files off the phone, checks its
 /// copies, and then puts `pulled.csv` in the folder: a name, a size and a SHA-256 for each file it
 /// holds. When the rows file is opened (the first fix after a launch, and each day's first), every
-/// file named there is deleted if it is not one of the current day's two and its own bytes have
-/// that size and that hash. Anything else stays where it is.
+/// file named there is deleted if it is not one of the current day's two, was last written more
+/// than ten minutes ago, and its own bytes have that size and that hash. Anything else stays
+/// where it is.
 @MainActor
 final class RawLocationsLog {
 
@@ -71,6 +80,12 @@ final class RawLocationsLog {
     nonisolated static let rowsStem = "raw-locations"
     nonisolated static let contextsStem = "drift-contexts"
     nonisolated static let receiptFileName = "pulled.csv"
+
+    /// A file written this recently is not deleted, whatever the receipt says.
+    nonisolated static let recentlyWrittenInterval: TimeInterval = 600
+
+    /// With less than this really free on the phone, no file is opened.
+    nonisolated static let minimumFreeCapacity: Int64 = 2_000_000_000
 
     nonisolated static let header = "timestampSince2001,lat,lon,hAcc,vAcc,altitude,speed,speedAcc,course,courseAcc,floor,recordingState,deliveredAtSince2001"
 
@@ -96,6 +111,14 @@ final class RawLocationsLog {
         didSet {
             rows.retryInterval = retryInterval
             contexts.retryInterval = retryInterval
+        }
+    }
+
+    /// The bytes really free on the volume that holds `folderURL`, or nil when that cannot be read.
+    var freeCapacity: @MainActor (_ folderURL: URL) -> Int64? = DailyFile.volumeFreeCapacity {
+        didSet {
+            rows.freeCapacity = freeCapacity
+            contexts.freeCapacity = freeCapacity
         }
     }
 
@@ -202,7 +225,9 @@ final class RawLocationsLog {
     // MARK: - Removing pulled files
 
     /// Deletes the files the receipt proves the laptop holds: named in `pulled.csv`, not one of the
-    /// current day's two, and with that size and SHA-256 on disk now. Reads and deletes nothing else.
+    /// current day's two, not written in the last ten minutes (a closed file is not; one being
+    /// written through a clock set back would be), and with that size and SHA-256 on disk now.
+    /// Reads and deletes nothing else.
     nonisolated static func removePulledFiles(in folderURL: URL, now: Date = Date()) {
         let fileManager = FileManager.default
         let receiptURL = folderURL.appendingPathComponent(receiptFileName)
@@ -225,6 +250,9 @@ final class RawLocationsLog {
 
             let fileURL = folderURL.appendingPathComponent(name)
             guard let attributes = try? fileManager.attributesOfItem(atPath: fileURL.path) else { continue }
+
+            guard let modified = attributes[.modificationDate] as? Date,
+                  now.timeIntervalSince(modified) > recentlyWrittenInterval else { continue }
 
             guard attributes[.type] as? FileAttributeType == .typeRegular,
                   (attributes[.size] as? NSNumber)?.uint64Value == bytes,
@@ -283,6 +311,15 @@ final class RawLocationsLog {
         private var lastFailureUptime: TimeInterval?
 
         var retryInterval: TimeInterval = 60
+
+        var freeCapacity: @MainActor (_ folderURL: URL) -> Int64? = DailyFile.volumeFreeCapacity
+
+        /// Free bytes not counting what iOS calls purgeable, which it does not reliably purge when
+        /// a write needs the room. Read from the folder's parent, since the folder may not exist yet.
+        static func volumeFreeCapacity(_ folderURL: URL) -> Int64? {
+            let values = try? folderURL.deletingLastPathComponent().resourceValues(forKeys: [.volumeAvailableCapacityKey])
+            return values?.volumeAvailableCapacity.map { Int64($0) }
+        }
 
         init(folderURL: URL, stem: String, header: String) {
             self.folderURL = folderURL
@@ -358,13 +395,19 @@ final class RawLocationsLog {
             var needsHeader = true
             var needsLineEnding = false
 
+            if let free = freeCapacity(folderURL), free < RawLocationsLog.minimumFreeCapacity {
+                throw CocoaError(.fileWriteOutOfSpace)
+            }
+
             if !fileManager.fileExists(atPath: folderURL.path) {
                 try fileManager.createDirectory(at: folderURL, withIntermediateDirectories: true)
-                var folder = folderURL
-                var values = URLResourceValues()
-                values.isExcludedFromBackup = true
-                try? folder.setResourceValues(values)
             }
+
+            // at every open, not only when the folder is made here: the pull tool's receipt can make it first
+            var folder = folderURL
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            try? folder.setResourceValues(values)
 
             if fileManager.fileExists(atPath: fileURL.path) {
                 let reader = try FileHandle(forReadingFrom: fileURL)

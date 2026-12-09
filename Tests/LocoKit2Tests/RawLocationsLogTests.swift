@@ -65,9 +65,16 @@ final class RawLocationsLogTests: XCTestCase {
         return log
     }
 
+    /// Writes a file into the folder as if it had been written the day before `t0`: a file written
+    /// in the last ten minutes is never removed, and a staged closed file must not look like one.
     private func write(_ text: String, as name: String) throws {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try Data(text.utf8).write(to: folder.appendingPathComponent(name))
+        try setModified(Date(timeIntervalSinceReferenceDate: Self.t0 - 86_400), of: name)
+    }
+
+    private func setModified(_ date: Date, of name: String) throws {
+        try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: folder.appendingPathComponent(name).path)
     }
 
     private func lines(of name: String) throws -> [String] {
@@ -294,6 +301,17 @@ final class RawLocationsLogTests: XCTestCase {
         XCTAssertEqual(RawLocationsLog.DailyFile.fileName(stem: RawLocationsLog.rowsStem, day: 21_244), "raw-locations-2028-03-01.csv")
     }
 
+    func testTheDayIsUTCWhateverThePhonesTimeZone() {
+        // a day number is midnight UTC; west of Greenwich that is still the day before, east of the date line the day after
+        let zoneBefore = NSTimeZone.default
+        defer { NSTimeZone.default = zoneBefore }
+        for identifier in ["America/Los_Angeles", "Pacific/Kiritimati", "Asia/Tokyo", "UTC"] {
+            NSTimeZone.default = TimeZone(identifier: identifier)!
+            XCTAssertEqual(RawLocationsLog.DailyFile.fileName(stem: RawLocationsLog.rowsStem, day: 20_796), Self.rowsName, identifier)
+            XCTAssertEqual(RawLocationsLog.DailyFile.day(of: Date(timeIntervalSinceReferenceDate: Self.t0 + 86_399)), 20_796, identifier)
+        }
+    }
+
     func testARowGoesToTheDayOfTheClockAndAClosedFileIsNotWrittenAgain() throws {
         let clock = Clock(Date(timeIntervalSinceReferenceDate: Self.t0 + 86_399))     // 23:59:59 on the 9th
         let log = makeLog(clock: clock)
@@ -318,6 +336,40 @@ final class RawLocationsLogTests: XCTestCase {
     func testTheFolderIsLeftOutOfBackups() throws {
         makeLog().append(Self.awkwardFix(), recordingState: .recording, deliveredAt: Self.deliveredAt)
         XCTAssertEqual(try folder.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
+    }
+
+    func testAFolderMadeByAnotherHandIsLeftOutOfBackupsToo() throws {
+        // the pull tool's receipt can make the folder before the log ever opens a file in it
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        XCTAssertNotEqual(try folder.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
+
+        makeLog().append(Self.awkwardFix(), recordingState: .recording, deliveredAt: Self.deliveredAt)
+        XCTAssertEqual(try folder.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
+    }
+
+    func testNoFileIsOpenedWhileThePhoneIsNearlyFull() throws {
+        let log = makeLog()
+        log.retryInterval = 0
+        let free = Runs()
+        log.freeCapacity = { free.folders.append($0); return RawLocationsLog.minimumFreeCapacity - 1 }
+
+        log.append(Self.awkwardFix(at: Self.t0 + 1), recordingState: .recording, deliveredAt: Self.deliveredAt)
+        log.noteDriftContext(nil, usedFor: Self.awkwardFix(at: Self.t0 + 1))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path), "one byte under the floor: nothing is made")
+        XCTAssertEqual(free.folders.map(\.path), [folder.path, folder.path], "asked once an open, for each of the two files")
+
+        // room again: the next fix is written, and the ones before it are not in the file
+        log.freeCapacity = { _ in RawLocationsLog.minimumFreeCapacity }
+        log.append(Self.awkwardFix(at: Self.t0 + 2), recordingState: .recording, deliveredAt: Self.deliveredAt)
+        log.append(Self.awkwardFix(at: Self.t0 + 3), recordingState: .recording, deliveredAt: Self.deliveredAt)
+        XCTAssertEqual(try fileLines(), [RawLocationsLog.header,
+                                         RawLocationsLog.line(for: Self.awkwardFix(at: Self.t0 + 2), recordingState: .recording, deliveredAt: Self.deliveredAt),
+                                         RawLocationsLog.line(for: Self.awkwardFix(at: Self.t0 + 3), recordingState: .recording, deliveredAt: Self.deliveredAt)])
+
+        // a file already open is written to its end, whatever the disk then reads
+        log.freeCapacity = { _ in 0 }
+        log.append(Self.awkwardFix(at: Self.t0 + 4), recordingState: .recording, deliveredAt: Self.deliveredAt)
+        XCTAssertEqual(try fileLines().count, 4)
     }
 
     // MARK: - The drift context
@@ -529,6 +581,21 @@ final class RawLocationsLogTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: directory.appendingPathComponent("outside.csv").path))
     }
 
+    func testAReceiptedFileWrittenInTheLastTenMinutesIsKept() throws {
+        // a closed day's file that something is still writing (a clock set back): the receipt matches it now, and it stays
+        let name = "raw-locations-2026-12-08.csv"
+        try write(RawLocationsLog.header + "\n", as: name)
+        try write("name,bytes,sha256\n" + (try receiptLine(for: name)) + "\n", as: RawLocationsLog.receiptFileName)
+
+        try setModified(Self.noon.addingTimeInterval(-RawLocationsLog.recentlyWrittenInterval), of: name)
+        RawLocationsLog.removePulledFiles(in: folder, now: Self.noon)
+        XCTAssertEqual(try folderNames(), [RawLocationsLog.receiptFileName, name], "written exactly ten minutes ago: kept")
+
+        try setModified(Self.noon.addingTimeInterval(-RawLocationsLog.recentlyWrittenInterval - 1), of: name)
+        RawLocationsLog.removePulledFiles(in: folder, now: Self.noon)
+        XCTAssertEqual(try folderNames(), [RawLocationsLog.receiptFileName], "a second older: removed")
+    }
+
     func testTheRemovalRunsWhenTheRowsFileIsOpened() throws {
         let clock = Clock(Self.noon)
         let runs = Runs()
@@ -558,6 +625,8 @@ final class RawLocationsLogTests: XCTestCase {
         XCTAssertEqual(try fileLines().count, 3, "still open: kept and written to, whatever the receipt says")
 
         // the next day's first fix: the 9th's file has grown since the receipt, so it is kept
+        // (its last write is put at the test's clock, since the log wrote it by the real one)
+        try setModified(Self.noon, of: Self.rowsName)
         clock.date = Self.noon.addingTimeInterval(86_400)
         log.append(Self.awkwardFix(at: Self.t0 + 3), recordingState: .recording, deliveredAt: Self.deliveredAt)
         XCTAssertEqual(try folderNames(), [RawLocationsLog.receiptFileName, "raw-locations-2026-12-09.csv", "raw-locations-2026-12-10.csv"])
