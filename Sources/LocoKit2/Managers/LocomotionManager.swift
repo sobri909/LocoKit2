@@ -410,6 +410,15 @@ public final class LocomotionManager: @unchecked Sendable {
     
     @MainActor
     internal func add(location: CLLocation, deliveredAt: Date) async {
+        // BIG-434: the raw log is written here and not in the delegate, ahead of the gate below, so
+        // that a row holds the recording state the gate reads for this fix (the delegate hands the
+        // fix to a detached task, so other main-actor work, a state change included, can run before
+        // this point) and rows are in the order the gate ran. With the flag off this is one Bool
+        // read and nothing else.
+        if recordRawLocations {
+            RawLocationsLog.shared.append(location, recordingState: recordingState)
+        }
+
         // only accept locations when recording is supposed to be happening
         guard recordingState == .recording || recordingState == .wakeup else { return }
 
@@ -901,51 +910,11 @@ public final class LocomotionManager: @unchecked Sendable {
             // permanently load-bearing.
             guard manager !== parent.sleepLocationManager else { return }
 
-            if parent.recordRawLocations {
-                for location in locations {
-                    Self.dumpRawLocation(location)
-                }
-            }
-
             let deliveredAt = Date()  // BIG-1032: the batch's delivery time, before the hop to the main actor
             Task.detached {
                 for location in locations {
                     await self.parent.add(location: location, deliveredAt: deliveredAt)
                 }
-            }
-        }
-
-        nonisolated(unsafe) private static var rawDumpFileHandle: FileHandle?
-        nonisolated(unsafe) private static var rawDumpInitialised = false
-
-        private static func dumpRawLocation(_ location: CLLocation) {
-            if !rawDumpInitialised {
-                rawDumpInitialised = true
-                let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-                let file = docs.appendingPathComponent("raw_locations.csv")
-                if !FileManager.default.fileExists(atPath: file.path) {
-                    let header = "timestamp,lat,lon,hAcc,vAcc,altitude,speed,speedAcc,course,courseAcc,floor\n"
-                    FileManager.default.createFile(atPath: file.path, contents: header.data(using: .utf8))
-                }
-                rawDumpFileHandle = FileHandle(forWritingAtPath: file.path)
-                rawDumpFileHandle?.seekToEndOfFile()
-            }
-
-            let line = String(format: "%.3f,%.8f,%.8f,%.1f,%.1f,%.1f,%.2f,%.2f,%.2f,%.2f,%@\n",
-                              location.timestamp.timeIntervalSince1970,
-                              location.coordinate.latitude,
-                              location.coordinate.longitude,
-                              location.horizontalAccuracy,
-                              location.verticalAccuracy,
-                              location.altitude,
-                              location.speed,
-                              location.speedAccuracy,
-                              location.course,
-                              location.courseAccuracy,
-                              location.floor.map { String($0.level) } ?? "")
-
-            if let data = line.data(using: .utf8) {
-                rawDumpFileHandle?.write(data)
             }
         }
 
