@@ -528,7 +528,16 @@ public final class LocomotionManager: @unchecked Sendable {
 
     @MainActor
     private func applyDriftInflation(to location: CLLocation) async -> CLLocation? {
-        guard let context = await TimelineRecorder.currentDriftContext(for: location) else {
+        let context = await TimelineRecorder.currentDriftContext(for: location)
+
+        // BIG-434: the context is the one thing this path reads for a fix that its raw row does not
+        // hold, so a change of it is written beside the rows. With the flag off this is the flag's
+        // read and nothing else.
+        if recordRawLocations {
+            RawLocationsLog.shared.noteDriftContext(context, usedFor: location)
+        }
+
+        guard let context else {
             lastDriftContext = nil
             lastDriftResult = nil
             return nil
