@@ -18,6 +18,9 @@ final class RawLocationsLogTests: XCTestCase {
     // 2026-12-09T00:00:00Z in seconds since the reference date (`date -u -j -f %s 1796774400`; 1796774400 − 978307200)
     private static let t0: TimeInterval = 818_467_200
 
+    /// When the delegate received the fix: a little after the fix's own time, and as awkward a number.
+    private static let deliveredAt = Date(timeIntervalSinceReferenceDate: t0 + 0.127_777_777_777)
+
     private var directory: URL!
 
     override func setUp() async throws {
@@ -58,9 +61,9 @@ final class RawLocationsLogTests: XCTestCase {
 
     func testEveryNumberReadsBackBitForBit() throws {
         let fix = Self.awkwardFix()
-        let fields = RawLocationsLog.line(for: fix, recordingState: .wakeup).split(separator: ",", omittingEmptySubsequences: false).map(String.init)
+        let fields = RawLocationsLog.line(for: fix, recordingState: .wakeup, deliveredAt: Self.deliveredAt).split(separator: ",", omittingEmptySubsequences: false).map(String.init)
         XCTAssertEqual(fields.count, RawLocationsLog.header.split(separator: ",").count)
-        XCTAssertEqual(fields.count, 12)
+        XCTAssertEqual(fields.count, 13)
 
         let written: [Double] = [
             fix.timestamp.timeIntervalSinceReferenceDate, fix.coordinate.latitude, fix.coordinate.longitude,
@@ -74,6 +77,8 @@ final class RawLocationsLogTests: XCTestCase {
         XCTAssertEqual(Date(timeIntervalSinceReferenceDate: try XCTUnwrap(Double(fields[0]))), fix.timestamp)
         XCTAssertEqual(fields[10], "", "no floor from Core Location is an empty field")
         XCTAssertEqual(fields[11], String(RecordingState.wakeup.rawValue))
+        XCTAssertEqual(try XCTUnwrap(Double(fields[12])).bitPattern, Self.deliveredAt.timeIntervalSinceReferenceDate.bitPattern)
+        XCTAssertEqual(Date(timeIntervalSinceReferenceDate: try XCTUnwrap(Double(fields[12]))), Self.deliveredAt)
     }
 
     func testTheOldFormatDidNotReadBack() throws {
@@ -91,8 +96,9 @@ final class RawLocationsLogTests: XCTestCase {
                              altitude: 0, horizontalAccuracy: 65, verticalAccuracy: -1,
                              course: -1, courseAccuracy: -1, speed: -1, speedAccuracy: -1,
                              timestamp: Date(timeIntervalSinceReferenceDate: Self.t0))
-        let fields = RawLocationsLog.line(for: fix, recordingState: .recording).split(separator: ",", omittingEmptySubsequences: false).map(String.init)
-        XCTAssertEqual(fields, ["818467200.0", "-33.0", "151.0", "65.0", "-1.0", "0.0", "-1.0", "-1.0", "-1.0", "-1.0", "", "1"])
+        let fields = RawLocationsLog.line(for: fix, recordingState: .recording, deliveredAt: Date(timeIntervalSinceReferenceDate: Self.t0 + 1))
+            .split(separator: ",", omittingEmptySubsequences: false).map(String.init)
+        XCTAssertEqual(fields, ["818467200.0", "-33.0", "151.0", "65.0", "-1.0", "0.0", "-1.0", "-1.0", "-1.0", "-1.0", "", "1", "818467201.0"])
     }
 
     // MARK: - Two fixes inside one millisecond
@@ -105,8 +111,8 @@ final class RawLocationsLogTests: XCTestCase {
         func readTime(_ line: String) throws -> Double {
             try XCTUnwrap(Double(String(try XCTUnwrap(line.split(separator: ",").first))))
         }
-        let firstRead = try readTime(RawLocationsLog.line(for: first, recordingState: .recording))
-        let secondRead = try readTime(RawLocationsLog.line(for: second, recordingState: .recording))
+        let firstRead = try readTime(RawLocationsLog.line(for: first, recordingState: .recording, deliveredAt: Self.deliveredAt))
+        let secondRead = try readTime(RawLocationsLog.line(for: second, recordingState: .recording, deliveredAt: Self.deliveredAt))
         XCTAssertLessThan(firstRead, secondRead, "the out-of-order guard would drop the second fix on replay")
 
         // The control: the old line gave both the same time, which that guard reads as out of order.
@@ -131,26 +137,26 @@ final class RawLocationsLogTests: XCTestCase {
 
     func testHeaderIsWrittenOnceAndRowsAppendAcrossInstances() throws {
         let first = RawLocationsLog(fileURL: fileURL)
-        first.append(Self.awkwardFix(at: Self.t0 + 1), recordingState: .recording)
-        first.append(Self.awkwardFix(at: Self.t0 + 2), recordingState: .wakeup)
+        first.append(Self.awkwardFix(at: Self.t0 + 1), recordingState: .recording, deliveredAt: Self.deliveredAt)
+        first.append(Self.awkwardFix(at: Self.t0 + 2), recordingState: .wakeup, deliveredAt: Self.deliveredAt)
 
         // a second instance is the next launch
         let second = RawLocationsLog(fileURL: fileURL)
-        second.append(Self.awkwardFix(at: Self.t0 + 3), recordingState: .sleeping)
+        second.append(Self.awkwardFix(at: Self.t0 + 3), recordingState: .sleeping, deliveredAt: Self.deliveredAt)
 
         let lines = try fileLines()
         XCTAssertEqual(lines.count, 4)
         XCTAssertEqual(lines[0], RawLocationsLog.header)
         XCTAssertEqual(lines.filter { $0 == RawLocationsLog.header }.count, 1)
-        XCTAssertEqual(lines[1], RawLocationsLog.line(for: Self.awkwardFix(at: Self.t0 + 1), recordingState: .recording))
-        XCTAssertEqual(lines[3], RawLocationsLog.line(for: Self.awkwardFix(at: Self.t0 + 3), recordingState: .sleeping))
+        XCTAssertEqual(lines[1], RawLocationsLog.line(for: Self.awkwardFix(at: Self.t0 + 1), recordingState: .recording, deliveredAt: Self.deliveredAt))
+        XCTAssertEqual(lines[3], RawLocationsLog.line(for: Self.awkwardFix(at: Self.t0 + 3), recordingState: .sleeping, deliveredAt: Self.deliveredAt))
     }
 
     func testAFileWithOtherColumnsIsSetAsideWhole() throws {
         let old = "timestamp,lat,lon,hAcc,vAcc,altitude,speed,speedAcc,course,courseAcc,floor\n" + Self.oldLine(for: Self.awkwardFix()) + "\n"
         try Data(old.utf8).write(to: fileURL)
 
-        RawLocationsLog(fileURL: fileURL).append(Self.awkwardFix(at: Self.t0 + 1), recordingState: .recording)
+        RawLocationsLog(fileURL: fileURL).append(Self.awkwardFix(at: Self.t0 + 1), recordingState: .recording, deliveredAt: Self.deliveredAt)
 
         let lines = try fileLines()
         XCTAssertEqual(lines.count, 2)
@@ -166,7 +172,7 @@ final class RawLocationsLogTests: XCTestCase {
     func testAnEmptyFileGetsItsHeader() throws {
         try Data().write(to: fileURL)
 
-        RawLocationsLog(fileURL: fileURL).append(Self.awkwardFix(), recordingState: .recording)
+        RawLocationsLog(fileURL: fileURL).append(Self.awkwardFix(), recordingState: .recording, deliveredAt: Self.deliveredAt)
 
         let lines = try fileLines()
         XCTAssertEqual(lines.count, 2)
@@ -178,11 +184,11 @@ final class RawLocationsLogTests: XCTestCase {
         // a folder that does not exist: the file cannot be made
         let nowhere = directory.appendingPathComponent("missing").appendingPathComponent(RawLocationsLog.fileName)
         let log = RawLocationsLog(fileURL: nowhere)
-        log.append(Self.awkwardFix(), recordingState: .recording)
+        log.append(Self.awkwardFix(), recordingState: .recording, deliveredAt: Self.deliveredAt)
 
         // the folder appearing later changes nothing for this process: the log has ended
         try FileManager.default.createDirectory(at: nowhere.deletingLastPathComponent(), withIntermediateDirectories: true)
-        log.append(Self.awkwardFix(), recordingState: .recording)
+        log.append(Self.awkwardFix(), recordingState: .recording, deliveredAt: Self.deliveredAt)
         XCTAssertFalse(FileManager.default.fileExists(atPath: nowhere.path))
     }
 
@@ -205,13 +211,13 @@ final class RawLocationsLogTests: XCTestCase {
         let fix = Self.awkwardFix()
 
         loco.recordRawLocations = false
-        await loco.add(location: fix, deliveredAt: .now)
+        await loco.add(location: fix, deliveredAt: Self.deliveredAt)
         XCTAssertFalse(FileManager.default.fileExists(atPath: realFile.path), "flag off: no file may appear")
 
         loco.recordRawLocations = true
-        await loco.add(location: fix, deliveredAt: .now)
+        await loco.add(location: fix, deliveredAt: Self.deliveredAt)
         let lines = try String(contentsOf: realFile, encoding: .utf8).split(separator: "\n").map(String.init)
-        XCTAssertEqual(lines, [RawLocationsLog.header, RawLocationsLog.line(for: fix, recordingState: .off)])
+        XCTAssertEqual(lines, [RawLocationsLog.header, RawLocationsLog.line(for: fix, recordingState: .off, deliveredAt: Self.deliveredAt)])
         XCTAssertEqual(loco.lastRawLocation, lastRawBefore, "the gate refused the fix: the row was written ahead of it")
     }
 }

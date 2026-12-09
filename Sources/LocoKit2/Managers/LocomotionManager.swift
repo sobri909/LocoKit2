@@ -416,7 +416,7 @@ public final class LocomotionManager: @unchecked Sendable {
         // this point) and rows are in the order the gate ran. With the flag off this is one Bool
         // read and nothing else.
         if recordRawLocations {
-            RawLocationsLog.shared.append(location, recordingState: recordingState)
+            RawLocationsLog.shared.append(location, recordingState: recordingState, deliveredAt: deliveredAt)
         }
 
         // only accept locations when recording is supposed to be happening

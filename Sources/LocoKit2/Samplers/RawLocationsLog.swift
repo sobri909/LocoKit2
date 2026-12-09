@@ -10,12 +10,14 @@ import CoreLocation
 
 /// BIG-434: the raw locations CSV as a replay input. While `LocomotionManager.recordRawLocations`
 /// is on, every fix that reaches `add(location:deliveredAt:)` is appended here as one line, ahead of
-/// that function's state gate. A row holds the fix as Core Location gave it and the recording state
-/// the gate read for it, so a replay can refuse the fixes the recorder refused. Rows are in the order
-/// the gate ran, which is delivery order except where two batches overlap on the main actor.
+/// that function's state gate. A row holds the fix as Core Location gave it, the recording state
+/// the gate read for it, so a replay can refuse the fixes the recorder refused, and the time the
+/// delegate received the fix's batch, which is `add`'s other input and the only wall-clock time a
+/// replay can take from the file. Rows are in the order the gate ran, which is delivery order
+/// except where two batches overlap on the main actor.
 ///
 /// Every number is written in the shortest form that reads back to the same `Double`
-/// (`Double.description`). The fix's time is in seconds since the reference date
+/// (`Double.description`). Both times are in seconds since the reference date
 /// (2001-01-01T00:00:00Z), which is what a `Date` stores: adding the 1970 offset can round its last
 /// bit away, and a replay needs the same `Date` and not one beside it. The format before this one
 /// rounded the time to a millisecond and accuracies to 0.1 m, so two fixes inside one millisecond
@@ -31,7 +33,7 @@ final class RawLocationsLog {
 
     nonisolated static let fileName = "raw_locations.csv"
 
-    nonisolated static let header = "timestampSince2001,lat,lon,hAcc,vAcc,altitude,speed,speedAcc,course,courseAcc,floor,recordingState"
+    nonisolated static let header = "timestampSince2001,lat,lon,hAcc,vAcc,altitude,speed,speedAcc,course,courseAcc,floor,recordingState,deliveredAtSince2001"
 
     private let fileURL: URL
     private var handle: FileHandle?
@@ -43,13 +45,13 @@ final class RawLocationsLog {
 
     // MARK: - Writing
 
-    func append(_ location: CLLocation, recordingState: RecordingState) {
+    func append(_ location: CLLocation, recordingState: RecordingState, deliveredAt: Date) {
         guard !hasFailed else { return }
         do {
             if handle == nil {
                 handle = try openForAppending()
             }
-            let line = Self.line(for: location, recordingState: recordingState) + "\n"
+            let line = Self.line(for: location, recordingState: recordingState, deliveredAt: deliveredAt) + "\n"
             try handle?.write(contentsOf: Data(line.utf8))
 
         } catch {
@@ -62,7 +64,7 @@ final class RawLocationsLog {
 
     /// One row, without its line ending. `floor` is empty when Core Location gave none;
     /// `recordingState` is the state's raw value, as the samples table stores it.
-    nonisolated static func line(for location: CLLocation, recordingState: RecordingState) -> String {
+    nonisolated static func line(for location: CLLocation, recordingState: RecordingState, deliveredAt: Date) -> String {
         let fields: [String] = [
             location.timestamp.timeIntervalSinceReferenceDate.description,
             location.coordinate.latitude.description,
@@ -75,7 +77,8 @@ final class RawLocationsLog {
             location.course.description,
             location.courseAccuracy.description,
             location.floor.map { String($0.level) } ?? "",
-            String(recordingState.rawValue)
+            String(recordingState.rawValue),
+            deliveredAt.timeIntervalSinceReferenceDate.description
         ]
         return fields.joined(separator: ",")
     }
