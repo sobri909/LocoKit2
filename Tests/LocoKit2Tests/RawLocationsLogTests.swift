@@ -180,16 +180,23 @@ final class RawLocationsLogTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), [RawLocationsLog.fileName])
     }
 
-    func testAFailedWriteEndsTheLogAndDoesNotThrow() throws {
+    func testAFailedWriteIsTriedAgainLaterAndDoesNotThrow() throws {
         // a folder that does not exist: the file cannot be made
         let nowhere = directory.appendingPathComponent("missing").appendingPathComponent(RawLocationsLog.fileName)
         let log = RawLocationsLog(fileURL: nowhere)
-        log.append(Self.awkwardFix(), recordingState: .recording, deliveredAt: Self.deliveredAt)
+        log.append(Self.awkwardFix(at: Self.t0 + 1), recordingState: .recording, deliveredAt: Self.deliveredAt)
 
-        // the folder appearing later changes nothing for this process: the log has ended
+        // the folder appears, but inside the retry interval nothing is tried
         try FileManager.default.createDirectory(at: nowhere.deletingLastPathComponent(), withIntermediateDirectories: true)
-        log.append(Self.awkwardFix(), recordingState: .recording, deliveredAt: Self.deliveredAt)
+        log.append(Self.awkwardFix(at: Self.t0 + 2), recordingState: .recording, deliveredAt: Self.deliveredAt)
         XCTAssertFalse(FileManager.default.fileExists(atPath: nowhere.path))
+
+        // past the interval the next fix opens the file and is written; the two before it are not in it
+        log.retryInterval = 0
+        log.append(Self.awkwardFix(at: Self.t0 + 3), recordingState: .recording, deliveredAt: Self.deliveredAt)
+        let lines = try String(contentsOf: nowhere, encoding: .utf8).split(separator: "\n").map(String.init)
+        XCTAssertEqual(lines, [RawLocationsLog.header,
+                               RawLocationsLog.line(for: Self.awkwardFix(at: Self.t0 + 3), recordingState: .recording, deliveredAt: Self.deliveredAt)])
     }
 
     // MARK: - Through the recording path

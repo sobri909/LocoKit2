@@ -24,8 +24,9 @@ import CoreLocation
 /// read back as a tie, which the out-of-order guard drops.
 ///
 /// A file whose first line is not `header` (another build's columns) is set aside whole under a
-/// dated name and a new one is started, so no file holds two formats. A failed write is logged once
-/// and ends the log for the process; nothing here throws into the recording path.
+/// dated name and a new one is started, so no file holds two formats. A failed open or write (a
+/// full disk, a file not yet readable after a restart) is logged once and tried again a minute
+/// later; the fixes in between are not in the file. Nothing here throws into the recording path.
 @MainActor
 final class RawLocationsLog {
 
@@ -37,7 +38,10 @@ final class RawLocationsLog {
 
     private let fileURL: URL
     private var handle: FileHandle?
-    private var hasFailed = false
+    private var lastFailureAt: Date?
+
+    /// How long after a failed open or write before the next try.
+    var retryInterval: TimeInterval = 60
 
     init(fileURL: URL) {
         self.fileURL = fileURL
@@ -46,7 +50,7 @@ final class RawLocationsLog {
     // MARK: - Writing
 
     func append(_ location: CLLocation, recordingState: RecordingState, deliveredAt: Date) {
-        guard !hasFailed else { return }
+        if let lastFailureAt, Date().timeIntervalSince(lastFailureAt) < retryInterval { return }
         do {
             if handle == nil {
                 handle = try openForAppending()
@@ -54,11 +58,18 @@ final class RawLocationsLog {
             let line = Self.line(for: location, recordingState: recordingState, deliveredAt: deliveredAt) + "\n"
             try handle?.write(contentsOf: Data(line.utf8))
 
+            if lastFailureAt != nil {
+                lastFailureAt = nil
+                Log.info("RawLocationsLog: writing again (BIG-434)", subsystem: .locomotion)
+            }
+
         } catch {
-            hasFailed = true
             try? handle?.close()
             handle = nil
-            Log.error("RawLocationsLog: \(error.localizedDescription). No more raw locations will be written until the next launch (BIG-434)", subsystem: .locomotion)
+            if lastFailureAt == nil {
+                Log.error("RawLocationsLog: \(error.localizedDescription). Raw locations are not being written; trying again every \(Int(retryInterval)) s (BIG-434)", subsystem: .locomotion)
+            }
+            lastFailureAt = Date()
         }
     }
 
