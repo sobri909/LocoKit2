@@ -190,6 +190,9 @@ public struct TimelineItem: FetchableRecord, Codable, Identifiable, Hashable, Se
     }
 
     public var assignmentConfirmed: Bool {
+        // data gaps have nothing to confirm - left as a gap is a finished state (BIG-701)
+        if (try? isDataGap) == true { return true }
+
         if let visit {
             if visit.confirmedPlace {
                 return true
