@@ -272,8 +272,8 @@ public enum ActivityTypesManager {
                 let samples = try await fetchTrainingSamples(for: model)
                 Log.debug("UPDATING: \(model.geoKey), SAMPLES BATCH: \(samples.count), duration: \(start.age)", subsystem: .activitytypes)
 
-                let (url, samplesAdded, typesAdded) = try exportCSV(samples: samples, appendingTo: csvFile)
-                Log.debug("UPDATING: \(model.geoKey), CSV EXPORT: \(samplesAdded) samples, elapsed: \(start.age)", subsystem: .activitytypes)
+                let (url, samplesAdded, typesAdded, writes) = try exportCSV(samples: samples, appendingTo: csvFile)
+                Log.debug("UPDATING: \(model.geoKey), CSV EXPORT: \(samplesAdded) samples in \(writes) writes, elapsed: \(start.age)", subsystem: .activitytypes)
                 csvFile = url
                 samplesCount += samplesAdded
                 includedTypes.formUnion(typesAdded)
@@ -303,7 +303,7 @@ public enum ActivityTypesManager {
                     fakeSample.zAcceleration = 0
                     fakeSample.stepHz = 0
 
-                    let (url, samplesAdded, typesAdded) = try exportCSV(samples: [fakeSample], appendingTo: csvFile)
+                    let (url, samplesAdded, typesAdded, _) = try exportCSV(samples: [fakeSample], appendingTo: csvFile)
                     csvFile = url
                     samplesCount += samplesAdded
                     includedTypes.formUnion(typesAdded)
@@ -417,36 +417,9 @@ public enum ActivityTypesManager {
             // csvFile + tempModelFile declared at top of closure for defer cleanup
             try? FileManager.default.removeItem(at: csvFile)
 
-            let header = "confirmedActivityType,stepHz,xyAcceleration,zAcceleration,movingState,verticalAccuracy,horizontalAccuracy,speed,course,latitude,longitude,altitude,heartRate,timeOfDay,sinceVisitStart"
-            try header.appendLineTo(csvFile)
+            let (samplesCount, includedTypes, writes) = try exportBD0CSV(samples: samples, to: csvFile)
 
-            var samplesCount = 0
-            var includedTypes: Set<ActivityType> = []
-
-            for sample in samples {
-                guard let confirmedType = sample.confirmedActivityType else { continue }
-                guard let bucket = confirmedType.bd0Bucket else { continue }
-                guard let location = sample.location, location.hasUsableCoordinate else { continue }
-                guard location.speed >= 0, location.course >= 0 else { continue }
-                guard let stepHz = sample.stepHz else { continue }
-                guard let xyAcceleration = sample.xyAcceleration else { continue }
-                guard let zAcceleration = sample.zAcceleration else { continue }
-                guard location.horizontalAccuracy > 0 else { continue }
-                guard location.verticalAccuracy > 0 else { continue }
-
-                includedTypes.insert(bucket)
-
-                var line = ""
-                line += "\(bucket.rawValue),\(stepHz),\(xyAcceleration),\(zAcceleration),\(sample.movingState.rawValue),"
-                line += "\(location.verticalAccuracy),\(location.horizontalAccuracy),\(location.speed),\(location.course),"
-                line += "\(location.coordinate.latitude),\(location.coordinate.longitude),\(location.altitude),\(sample.heartRate ?? -1),"
-                line += "\(sample.timeOfDay),\(sample.sinceVisitStart)"
-
-                try line.appendLineTo(csvFile)
-                samplesCount += 1
-            }
-
-            print("BD0: Exported \(samplesCount) samples with \(includedTypes.count) types")
+            print("BD0: Exported \(samplesCount) samples with \(includedTypes.count) types in \(writes) writes")
 
             guard samplesCount > 0, includedTypes.count > 1 else {
                 throw NSError(domain: "ActivityTypes", code: 0, userInfo: [
@@ -527,8 +500,67 @@ public enum ActivityTypesManager {
         }
     }
 
+    // MARK: - Training CSVs
+
+    /// Lines bound for a CSV file, written to it a chunk at a time.
+    ///
+    /// A write to the file is an open, a seek to the end, a write and a close (`Data.append(to:)`).
+    /// Done for each line, that was one such cycle per sample of a model's CSV (BIG-627). Lines
+    /// wait here and go to the file when `flushThreshold` bytes of them have gathered, and once
+    /// more at the end if any are still waiting. When nothing throws, the bytes that reach the
+    /// file, and their order, are the per-line form's.
+    struct CSVLineBuffer {
+        static let defaultFlushThreshold = 1 << 20
+
+        private let url: URL
+        private let flushThreshold: Int
+        private var pending = Data()
+        private var writes = 0
+
+        /// Runs `body` with a buffer for `url`, then writes whatever is still waiting, so a caller
+        /// cannot leave lines behind. Returns the number of writes made to the file.
+        /// If `body` or a write throws, the lines still waiting are not written.
+        @discardableResult
+        static func write(
+            to url: URL,
+            flushThreshold: Int = defaultFlushThreshold,
+            _ body: (inout CSVLineBuffer) throws -> Void
+        ) throws -> Int {
+            var buffer = CSVLineBuffer(url: url, flushThreshold: flushThreshold)
+            try body(&buffer)
+            try buffer.flush()
+            return buffer.writes
+        }
+
+        private init(url: URL, flushThreshold: Int) {
+            self.url = url
+            self.flushThreshold = flushThreshold
+        }
+
+        /// Adds `line` and a line feed.
+        mutating func append(_ line: String) throws {
+            pending.append(contentsOf: line.utf8)
+            pending.append(0x0A)
+            if pending.count >= flushThreshold { try flush() }
+        }
+
+        private mutating func flush() throws {
+            guard !pending.isEmpty else { return }
+            try pending.append(to: url)
+            writes += 1
+            pending.removeAll(keepingCapacity: true)
+        }
+    }
+
+    /// Writes the training CSV for `samples`: a new file that starts with the header line, or more
+    /// lines on the end of `appendingTo`. Returns the file, how many samples went in, their types,
+    /// and how many writes to the file it took.
     nonisolated
-    private static func exportCSV(samples: [LocomotionSample], appendingTo: URL? = nil) throws -> (URL, Int, Set<ActivityType>) {
+    static func exportCSV(
+        samples: [LocomotionSample],
+        appendingTo: URL? = nil,
+        flushThreshold: Int = CSVLineBuffer.defaultFlushThreshold
+    ) throws -> (URL, Int, Set<ActivityType>, writes: Int) {
         let modelFeatures = [
             "confirmedActivityType", "stepHz", "xyAcceleration", "zAcceleration", "movingState",
             "verticalAccuracy", "horizontalAccuracy", "speed", "course",
@@ -538,40 +570,85 @@ public enum ActivityTypesManager {
 
         let csvFile = appendingTo ?? FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
 
-        // header the csv file
-        if appendingTo == nil {
-            try modelFeatures.joined(separator: ",").appendLineTo(csvFile)
-        }
-
         var samplesAdded = 0
         var includedTypes: Set<ActivityType> = []
 
-        // write the samples to file
-        for sample in samples {
-            guard let confirmedActivityType = sample.confirmedActivityType else { continue }
-            guard let location = sample.location, location.hasUsableCoordinate else { continue }
-            guard location.speed >= 0, location.course >= 0 else { continue }
-            guard let stepHz = sample.stepHz else { continue }
-            guard let xyAcceleration = sample.xyAcceleration else { continue }
-            guard let zAcceleration = sample.zAcceleration else { continue }
-            guard location.speed >= 0 else { continue }
-            guard location.course >= 0 else { continue }
-            guard location.horizontalAccuracy > 0 else { continue }
-            guard location.verticalAccuracy > 0 else { continue }
+        let writes = try CSVLineBuffer.write(to: csvFile, flushThreshold: flushThreshold) { buffer in
+            // header the csv file
+            if appendingTo == nil {
+                try buffer.append(modelFeatures.joined(separator: ","))
+            }
 
-            includedTypes.insert(sample.confirmedActivityType!)
+            // write the samples to file
+            for sample in samples {
+                guard let confirmedActivityType = sample.confirmedActivityType else { continue }
+                guard let location = sample.location, location.hasUsableCoordinate else { continue }
+                guard location.speed >= 0, location.course >= 0 else { continue }
+                guard let stepHz = sample.stepHz else { continue }
+                guard let xyAcceleration = sample.xyAcceleration else { continue }
+                guard let zAcceleration = sample.zAcceleration else { continue }
+                guard location.speed >= 0 else { continue }
+                guard location.course >= 0 else { continue }
+                guard location.horizontalAccuracy > 0 else { continue }
+                guard location.verticalAccuracy > 0 else { continue }
 
-            var line = ""
-            line += "\(confirmedActivityType.rawValue),\(stepHz),\(xyAcceleration),\(zAcceleration),\(sample.movingState.rawValue),"
-            line += "\(location.verticalAccuracy),\(location.horizontalAccuracy),\(location.speed),\(location.course),"
-            line += "\(location.coordinate.latitude),\(location.coordinate.longitude),\(location.altitude),\(sample.heartRate ?? -1),"
-            line += "\(sample.timeOfDay),\(sample.sinceVisitStart)"
+                includedTypes.insert(sample.confirmedActivityType!)
 
-            try line.appendLineTo(csvFile)
-            samplesAdded += 1
+                var line = ""
+                line += "\(confirmedActivityType.rawValue),\(stepHz),\(xyAcceleration),\(zAcceleration),\(sample.movingState.rawValue),"
+                line += "\(location.verticalAccuracy),\(location.horizontalAccuracy),\(location.speed),\(location.course),"
+                line += "\(location.coordinate.latitude),\(location.coordinate.longitude),\(location.altitude),\(sample.heartRate ?? -1),"
+                line += "\(sample.timeOfDay),\(sample.sinceVisitStart)"
+
+                try buffer.append(line)
+                samplesAdded += 1
+            }
         }
 
-        return (csvFile, samplesAdded, includedTypes)
+        return (csvFile, samplesAdded, includedTypes, writes)
+    }
+
+    /// Writes the BD0 training CSV for `samples` to `csvFile`, header line first. Returns how many
+    /// samples went in, which BD0 buckets they fell in, and how many writes to the file it took.
+    nonisolated
+    static func exportBD0CSV(
+        samples: [LocomotionSample],
+        to csvFile: URL,
+        flushThreshold: Int = CSVLineBuffer.defaultFlushThreshold
+    ) throws -> (Int, Set<ActivityType>, writes: Int) {
+        let header = "confirmedActivityType,stepHz,xyAcceleration,zAcceleration,movingState,verticalAccuracy,horizontalAccuracy,speed,course,latitude,longitude,altitude,heartRate,timeOfDay,sinceVisitStart"
+
+        var samplesCount = 0
+        var includedTypes: Set<ActivityType> = []
+
+        let writes = try CSVLineBuffer.write(to: csvFile, flushThreshold: flushThreshold) { buffer in
+            try buffer.append(header)
+
+            for sample in samples {
+                guard let confirmedType = sample.confirmedActivityType else { continue }
+                guard let bucket = confirmedType.bd0Bucket else { continue }
+                guard let location = sample.location, location.hasUsableCoordinate else { continue }
+                guard location.speed >= 0, location.course >= 0 else { continue }
+                guard let stepHz = sample.stepHz else { continue }
+                guard let xyAcceleration = sample.xyAcceleration else { continue }
+                guard let zAcceleration = sample.zAcceleration else { continue }
+                guard location.horizontalAccuracy > 0 else { continue }
+                guard location.verticalAccuracy > 0 else { continue }
+
+                includedTypes.insert(bucket)
+
+                var line = ""
+                line += "\(bucket.rawValue),\(stepHz),\(xyAcceleration),\(zAcceleration),\(sample.movingState.rawValue),"
+                line += "\(location.verticalAccuracy),\(location.horizontalAccuracy),\(location.speed),\(location.course),"
+                line += "\(location.coordinate.latitude),\(location.coordinate.longitude),\(location.altitude),\(sample.heartRate ?? -1),"
+                line += "\(sample.timeOfDay),\(sample.sinceVisitStart)"
+
+                try buffer.append(line)
+                samplesCount += 1
+            }
+        }
+
+        return (samplesCount, includedTypes, writes)
     }
 
 }
