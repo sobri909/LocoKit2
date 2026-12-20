@@ -123,22 +123,72 @@ public struct TimelineItemVisit: FetchableRecord, PersistableRecord, Identifiabl
 
     // MARK: - Place
 
-    public func assignPlace(_ place: Place, confirm: Bool = false, uncertain: Bool = false) async {
-        // don't overwrite a confirmed assignment with an unconfirmed one
-        if !confirm, confirmedPlace, placeId != nil { return }
+    /// What `assignPlace(_:confirm:uncertain:)` did (BIG-1132).
+    public enum PlaceAssignment: Sendable, Equatable {
+        /// The row was written. `previousPlaceId` is the place the row held before the write.
+        case written(previousPlaceId: String?)
+        /// Unconfirmed only: the row already had this place with this uncertainty, so nothing was
+        /// written, marked stale or processed.
+        case unchanged
+        /// Nothing was written, because the row is gone; or, unconfirmed only, because this copy is
+        /// confirmed, or the row has since been confirmed, given a custom title or another place than
+        /// this copy had.
+        case refused
+        /// The write threw; the error is logged.
+        case failed
+    }
 
-        let previousPlaceId = placeId
+    /// Assigns a place to this visit.
+    ///
+    /// Both branches decide on the row as stored, read again in the same transaction as the write, not
+    /// on this copy (BIG-1132). A copy can be a second or more behind the database (a day list's: a
+    /// one-second debounce, then a fetch).
+    ///
+    /// Confirming (`confirm: true`, the user's choice) writes the given place, confirmed and certain,
+    /// over whatever the row holds, so a look that changed the row after the copy was taken neither
+    /// leaves the row confirmed on a place the user never saw nor makes the write break the schema's
+    /// uncertain-requires-unconfirmed check; the place the row held is the one marked stale as displaced.
+    ///
+    /// Unconfirmed (the auto-assigner's) writes nothing if the row has since been confirmed, given a
+    /// custom title or another place than this copy had: a diff against a stale copy once wrote its pick
+    /// over a place the user had just confirmed, or put a place beside a custom title they had just
+    /// given. And when the row already has this place with this uncertainty, nothing is written, marked
+    /// stale or processed, so a look that changes nothing costs nothing.
+    ///
+    /// A row that is gone is refused on either branch, with no write.
+    @discardableResult
+    public func assignPlace(_ place: Place, confirm: Bool = false, uncertain: Bool = false) async -> PlaceAssignment {
+        // don't overwrite a confirmed assignment with an unconfirmed one
+        if !confirm, confirmedPlace, placeId != nil { return .refused }
+
+        let copyPlaceId = placeId
 
         do {
-            try await Database.pool.write { db in
-                var mutableSelf = self
-                try mutableSelf.updateChanges(db) {
+            let outcome = try await Database.pool.write { db -> PlaceAssignment in
+                guard var row = try TimelineItemVisit.fetchOne(db, id: itemId) else { return .refused }
+                let storedPlaceId = row.placeId
+
+                if confirm {
+                    try row.updateChanges(db) {
+                        $0.placeId = place.id
+                        $0.confirmedPlace = confirm
+                        $0.setUncertainty(uncertain)
+                        $0.customTitle = nil
+                    }
+                    return .written(previousPlaceId: storedPlaceId)
+                }
+
+                if row.confirmedPlace || row.customTitle != nil || storedPlaceId != copyPlaceId { return .refused }
+                let changed = try row.updateChanges(db) {
                     $0.placeId = place.id
                     $0.confirmedPlace = confirm
                     $0.setUncertainty(uncertain)
                     $0.customTitle = nil
                 }
+                return changed ? .written(previousPlaceId: storedPlaceId) : .unchanged
             }
+
+            guard case .written(let previousPlaceId) = outcome else { return outcome }
 
             Task {
                 await place.markStale()
@@ -178,8 +228,11 @@ public struct TimelineItemVisit: FetchableRecord, PersistableRecord, Identifiabl
             // process timeline changes after place assignment
             await TimelineProcessor.processFrom(itemId: itemId)
 
+            return outcome
+
         } catch {
             Log.error(error, subsystem: .database)
+            return .failed
         }
     }
 
