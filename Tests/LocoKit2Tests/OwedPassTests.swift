@@ -1,0 +1,186 @@
+//
+//  OwedPassTests.swift
+//  LocoKit2
+//
+//  Created by Claude on 2026-12-20
+//
+//  BIG-1137: a day's health, classify and process pass starts only from TimelineSegment.update(from:),
+//  behind two guards: the page is shown (shouldReprocessOnUpdate) and the app is active. A fetch whose
+//  update met either guard left nothing owed, and a past day's items don't change by themselves, so no
+//  later update came: that day's trips stayed unclassified until something on the day was touched.
+//
+//  Each test stages its guard deterministically, since the race on a phone can't be counted on:
+//  - the app's state through `TimelineSegment.isAppActive`, which the segment reads wherever it decides
+//    whether the pass may run (the test runner's own state is whatever it is);
+//  - the app becoming active by posting a notification name of the test's own, which the segment
+//    observes in place of UIKit's (`TimelineSegment.becameActiveNotification`, read at init);
+//  - the page being shown as TimelineDayViewModel.onPageAppear() shows it: shouldReprocessOnUpdate on,
+//    then resumeProcessingIfNeeded(); let go as onPageDisappear() lets it go: off, then cancelProcessing().
+//
+//  What a test counts is passes started (`passesStarted`, `owedPassesStarted`), not what the pass
+//  wrote: classification needs models this test database doesn't have.
+
+import XCTest
+import CoreLocation
+import GRDB
+import UIKit
+@testable import LocoKit2
+
+final class OwedPassTests: XCTestCase {
+
+    private static let becameActive = Notification.Name("OwedPassTests.becameActive")
+
+    override func setUp() async throws {
+        _ = TimelineTestFixtures.migrated
+    }
+
+    // MARK: - The pass skipped because the app was not active
+
+    /// The brief's reproduction: the page is shown before its fetch lands (the app's order: the view
+    /// model's segment, then onAppear, then the fetch), the fetch lands while the app is not active,
+    /// then the app becomes active. Without the fix the pass never runs; with it, once.
+    @MainActor
+    func testAPassSkippedWhileTheAppWasNotActiveRunsOnceWhenTheAppBecomesActive() async throws {
+        let restore = Self.stageAppState(active: false)
+        defer { restore() }
+
+        let segment = try await Self.shownDay()
+        XCTAssertEqual(segment.passesStarted, 0, "staging: the update landed while the app was not active, so no pass started")
+
+        TimelineSegment.isAppActive = { true }
+        Self.postBecameActive()
+        try await Self.waitUntil("the owed pass after the app became active") { segment.owedPassesStarted == 1 }
+
+        // the mark is spent: a second activation, and the page shown again, start nothing more
+        Self.postBecameActive()
+        segment.resumeProcessingIfNeeded()
+        try await Self.settle()
+        XCTAssertEqual(segment.owedPassesStarted, 1, "an owed pass runs once: its own start spends the mark")
+        XCTAssertGreaterThanOrEqual(segment.passesStarted, 1)
+        print("BIG-1137 reading: passes started \(segment.passesStarted), owed passes started \(segment.owedPassesStarted)")
+    }
+
+    /// The owed pass never runs while the app is not active: not when the page is shown again, and not
+    /// when the activation notification arrives while the state still reads not active.
+    @MainActor
+    func testAnOwedPassNeverRunsWhileTheAppIsNotActive() async throws {
+        let restore = Self.stageAppState(active: false)
+        defer { restore() }
+
+        let segment = try await Self.shownDay()
+        segment.resumeProcessingIfNeeded()
+        Self.postBecameActive()
+        try await Self.settle()
+
+        XCTAssertEqual(segment.passesStarted, 0, "no pass may start while the app is not active")
+        XCTAssertEqual(segment.owedPassesStarted, 0)
+    }
+
+    /// A page let go (swiped away) owes its pass to nobody until it is shown again: the app becoming
+    /// active starts nothing for it. Shown again with the app active, the pass is still owed and runs.
+    @MainActor
+    func testAnOwedPassIsNotRunForAPageLetGoUntilItIsShownAgain() async throws {
+        let restore = Self.stageAppState(active: false)
+        defer { restore() }
+
+        let segment = try await Self.shownDay()
+
+        // let go, as onPageDisappear() does
+        segment.shouldReprocessOnUpdate = false
+        segment.cancelProcessing()
+
+        TimelineSegment.isAppActive = { true }
+        Self.postBecameActive()
+        try await Self.settle()
+        XCTAssertEqual(segment.passesStarted, 0, "a page let go must not run its owed pass")
+
+        // shown again, as onPageAppear() does
+        segment.shouldReprocessOnUpdate = true
+        segment.resumeProcessingIfNeeded()
+        try await Self.waitUntil("the owed pass when the page is shown again") { segment.owedPassesStarted == 1 }
+    }
+
+    /// A pass started by a later update (an observed change refetching the day) spends the mark, so
+    /// neither trigger starts another.
+    @MainActor
+    func testAPassStartedByALaterUpdateSpendsTheOwedMark() async throws {
+        let restore = Self.stageAppState(active: false)
+        defer { restore() }
+
+        let segment = try await Self.shownDay()
+        XCTAssertEqual(segment.passesStarted, 0, "staging: the first update landed while the app was not active")
+
+        // the app is active, and a change on the day refetches it before either trigger has fired
+        TimelineSegment.isAppActive = { true }
+        await segment.fetchItems()
+        XCTAssertEqual(segment.passesStarted, 1, "staging: the refetch's update started the day's pass")
+
+        Self.postBecameActive()
+        segment.resumeProcessingIfNeeded()
+        try await Self.settle()
+        XCTAssertEqual(segment.owedPassesStarted, 0, "a pass already started is not started again by the owed mark")
+    }
+
+    // MARK: - Helpers
+
+    /// Sets the app's state and the activation notification for one test; returns the restore.
+    @MainActor
+    private static func stageAppState(active: Bool) -> @MainActor () -> Void {
+        let originalActive = TimelineSegment.isAppActive
+        let originalNotification = TimelineSegment.becameActiveNotification
+        TimelineSegment.isAppActive = { active }
+        TimelineSegment.becameActiveNotification = becameActive
+        return {
+            TimelineSegment.isAppActive = originalActive
+            TimelineSegment.becameActiveNotification = originalNotification
+        }
+    }
+
+    @MainActor
+    private static func postBecameActive() {
+        NotificationCenter.default.post(name: becameActive, object: nil)
+    }
+
+    /// A day of its own holding one short visit, and a segment for it shown before its first fetch
+    /// lands, as the app shows a page; returned once that fetch has landed and settled.
+    @MainActor
+    private static func shownDay() async throws -> TimelineSegment {
+        let range = try await makeDay()
+        let segment = TimelineSegment(dateRange: range)
+        segment.shouldReprocessOnUpdate = true
+        segment.resumeProcessingIfNeeded()
+        try await waitUntil("the segment's first load") { segment.timelineItems?.count == 1 }
+        try await settle()
+        return segment
+    }
+
+    /// One visit of five samples a minute apart, two hours into a fresh test window, its samplesChanged
+    /// flag cleared as processing leaves an item it has finished with.
+    private static func makeDay() async throws -> DateInterval {
+        let start = TimelineTestFixtures.freshWindow()
+        let here = CLLocationCoordinate2D(latitude: 13.7400, longitude: 100.5600)
+        try await Database.pool.write { db in
+            let visit = try TimelineTestFixtures.makeItem(isVisit: true, start: start.addingTimeInterval(2 * 3600), count: 5, at: here, db: db)
+            guard var base = try TimelineItemBase.fetchOne(db, key: visit.id) else { throw TimelineError.itemNotFound }
+            try base.updateChanges(db) { $0.samplesChanged = false }
+        }
+        return DateInterval(start: start, duration: 86_400)
+    }
+
+    /// Long enough for a notification on the main queue and any task it starts to have run.
+    private static func settle() async throws {
+        try await Task.sleep(for: .milliseconds(750))
+    }
+
+    @MainActor
+    private static func waitUntil(_ what: String, timeout: TimeInterval = 10, _ condition: @MainActor () -> Bool) async throws {
+        let deadline = Date.now.addingTimeInterval(timeout)
+        while !condition() {
+            if Date.now > deadline {
+                XCTFail("timed out waiting for \(what)")
+                throw CancellationError()
+            }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+    }
+}

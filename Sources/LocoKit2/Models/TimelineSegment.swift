@@ -42,12 +42,55 @@ public final class TimelineSegment: Sendable {
     private var processingInterrupted = false
     private var loggedInactiveSkip = false
 
+    /// BIG-1137: why the newest fetch's classify and process pass did not start, while it hasn't. Set
+    /// where `update(from:)` returns without starting the pass, cleared whenever a pass starts. A past
+    /// day's items don't change by themselves, so no later update comes to run it: the pass is run from
+    /// the loaded items once the page is shown with the app active (`runOwedPassIfDue(trigger:)`).
+    /// Not `processingInterrupted`, which says a pass that had started was cancelled, and is served by
+    /// a refetch.
+    @ObservationIgnored
+    private var owedPass: OwedPass?
+
+    @ObservationIgnored
+    private var loggedOwedPass = false
+
+    /// BIG-1137: an owed pass is left to a fetch in flight, whose update starts the pass or records
+    /// it owed again.
+    @ObservationIgnored
+    private var fetchInFlight = false
+
+    @ObservationIgnored
+    nonisolated(unsafe)
+    private var activationObserver: (any NSObjectProtocol)?
+
+    /// How many classify and process passes this segment has started, and how many of them were owed
+    /// passes. Counters for the tests (BIG-1137); nothing reads them in the app.
+    @ObservationIgnored
+    private(set) var passesStarted = 0
+
+    @ObservationIgnored
+    private(set) var owedPassesStarted = 0
+
+    private enum OwedPass: String {
+        case appNotActive = "its update landed while the app was not active"
+    }
+
+    /// BIG-1137: whether the app counts as active, read at every point this segment decides whether
+    /// classify and process may run. A seam for the tests, which cannot set the app's state; the app
+    /// never replaces it.
+    static var isAppActive: @MainActor () -> Bool = { UIApplication.shared.applicationState == .active }
+
+    /// BIG-1137: the notification that says the app has become active. A seam for the tests, which
+    /// post their own name rather than UIKit's; the app never replaces it.
+    static var becameActiveNotification = UIApplication.didBecomeActiveNotification
+
     private let updateDebouncer = Debouncer()
 
     public init(dateRange: DateInterval, shouldReprocessOnUpdate: Bool = false) {
         self.shouldReprocessOnUpdate = shouldReprocessOnUpdate
         self.dateRange = dateRange
         setupObserver()
+        setupActivationObserver()
         Task { await fetchItems() }
     }
 
@@ -55,6 +98,9 @@ public final class TimelineSegment: Sendable {
         changesTask?.cancel()
         processingTask?.cancel()
         healthTask?.cancel()
+        if let activationObserver {
+            NotificationCenter.default.removeObserver(activationObserver)
+        }
     }
 
     // MARK: - Processing lifecycle
@@ -70,12 +116,16 @@ public final class TimelineSegment: Sendable {
         // BIG-963: a preloaded page fetched its items while hidden, when the health pass is skipped, and
         // showing it doesn't refetch unless processing was interrupted. So the pass runs here from the
         // loaded items; a page whose fetch hasn't landed yet gets it from that fetch's update instead.
-        if shouldReprocessOnUpdate, let timelineItems, UIApplication.shared.applicationState == .active {
+        if shouldReprocessOnUpdate, let timelineItems, Self.isAppActive() {
             updateHealthIfNeeded(for: timelineItems)
         }
-        guard processingInterrupted, shouldReprocessOnUpdate else { return }
-        processingInterrupted = false
-        Task { await fetchItems() }
+        if processingInterrupted, shouldReprocessOnUpdate {
+            processingInterrupted = false
+            // the refetch's update starts the pass, which serves an owed one too
+            Task { await fetchItems() }
+            return
+        }
+        runOwedPassIfDue(trigger: "the page was shown")
     }
 
     // MARK: -
@@ -101,6 +151,18 @@ public final class TimelineSegment: Sendable {
 
     // MARK: - Private
 
+    /// BIG-1137: an owed pass on a page already shown runs when the app becomes active. Block form on
+    /// the main queue, as AppGroup observes the same notification: UIKit posts it on the main thread.
+    private func setupActivationObserver() {
+        activationObserver = NotificationCenter.default.addObserver(
+            forName: Self.becameActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.runOwedPassIfDue(trigger: "the app became active")
+            }
+        }
+    }
+
     private func setupObserver() {
         changesTask = Task { [weak self] in
             for await changedRange in TimelineObserver.highlander.changesStream() {
@@ -114,7 +176,8 @@ public final class TimelineSegment: Sendable {
         }
     }
 
-    private func fetchItems() async {
+    /// Internal rather than private so that the tests can refetch as an observed change would (BIG-1137).
+    func fetchItems() async {
         guard let handle = OperationRegistry.startOperation(
             .timeline,
             operation: "TimelineSegment.fetchItems()",
@@ -129,6 +192,8 @@ public final class TimelineSegment: Sendable {
             return
         }
         defer { OperationRegistry.endOperation(handle) }
+        fetchInFlight = true
+        defer { fetchInFlight = false }
 
         let start = Date()
         do {
@@ -217,7 +282,7 @@ public final class TimelineSegment: Sendable {
         
         // early return if we're not supposed to modify the items at all
         guard shouldReprocessOnUpdate else { return }
-        guard UIApplication.shared.applicationState == .active else {
+        guard Self.isAppActive() else {
             // BIG-789: on a slow day view the load outlives the foreground session that started
             // it, and nothing was classified or processed for days with no line saying why.
             // Once per inactive stretch: a background relaunch updates the day segment on every
@@ -227,9 +292,21 @@ public final class TimelineSegment: Sendable {
                 loggedInactiveSkip = true
                 Log.info("TimelineSegment.update(from:) skipped classify/process: app not active (\(newItems.count) items); logged once until the app is active again", subsystem: .timeline)
             }
+            owedPass = .appNotActive
+            logOwedPassOnce(items: newItems.count)
             return
         }
         loggedInactiveSkip = false
+
+        startPass(newItems: newItems, oldItems: oldItems)
+    }
+
+    /// The day's health, classify and process pass, as `update(from:)` has always started it. Every
+    /// start clears an owed pass: the pass it would have run is this one or an older one.
+    private func startPass(newItems: [TimelineItem], oldItems: [TimelineItem]) {
+        owedPass = nil
+        loggedOwedPass = false
+        passesStarted += 1
 
         updateHealthIfNeeded(for: newItems)
 
@@ -238,6 +315,33 @@ public final class TimelineSegment: Sendable {
             await classify(items: newItems)
             await processItems(newItems, oldItems: oldItems)
         }
+    }
+
+    /// BIG-1137: run the pass the newest fetch skipped, from its loaded items, once the page is shown
+    /// with the app active. Called when the page is shown and when the app becomes active; never starts
+    /// a pass while the app is not active, for a page not shown, or while a fetch is in flight (that
+    /// fetch's update decides). `oldItems` empty, as for a page's first fetch: the skipped update may
+    /// have had older items, but processing then compares against nothing and processes.
+    private func runOwedPassIfDue(trigger: String) {
+        guard let owedPass, shouldReprocessOnUpdate, let timelineItems else { return }
+        guard !fetchInFlight else { return }
+        guard Self.isAppActive() else {
+            logOwedPassOnce(items: timelineItems.count)
+            return
+        }
+        // the samples count: classify's own done line gives a time and an item count only (BIG-1137)
+        let sampleCount = timelineItems.reduce(0) { $0 + ($1.samples?.count ?? 0) }
+        Log.info("TimelineSegment: owed classify/process pass running for \(dateRange.start.formatted(date: .abbreviated, time: .omitted)), \(timelineItems.count) items, \(sampleCount) samples: \(owedPass.rawValue); \(trigger) (BIG-1137)", subsystem: .timeline)
+        owedPassesStarted += 1
+        startPass(newItems: timelineItems, oldItems: [])
+    }
+
+    /// One line per owed pass, when it is recorded on a page that is shown: the line a device log needs
+    /// to tell a lost race whose pass never ran from one whose pass did (the running line above).
+    private func logOwedPassOnce(items: Int) {
+        guard let owedPass, shouldReprocessOnUpdate, !loggedOwedPass else { return }
+        loggedOwedPass = true
+        Log.info("TimelineSegment: classify/process owed for \(dateRange.start.formatted(date: .abbreviated, time: .omitted)), \(items) items: \(owedPass.rawValue); runs when the page is shown with the app active (BIG-1137)", subsystem: .timeline)
     }
 
     /// BIG-963: HealthKit data for the visible day, filled here rather than in `updateFrom`, behind the
