@@ -144,8 +144,10 @@ public final class TimelineSegment: Sendable {
         if processingInterrupted, shouldReprocessOnUpdate {
             processingInterrupted = false
             // the refetch's update starts the pass, which serves an owed one too; until it begins, an
-            // owed pass waits for it (BIG-1137)
+            // owed pass waits for it, and the trigger is kept for a refetch that ends without
+            // deciding (refused as a duplicate, or cancelled) (BIG-1137)
             refetchPending = true
+            deferredOwedTrigger = "the page was shown"
             Task { await fetchItems() }
             return
         }
@@ -401,7 +403,8 @@ public final class TimelineSegment: Sendable {
     private func runDeferredOwedTrigger() {
         guard let trigger = deferredOwedTrigger else { return }
         deferredOwedTrigger = nil
-        runOwedPassIfDue(trigger: "\(trigger), then waited for a fetch or a running pass")
+        let waited = ", then waited for a fetch or a running pass"
+        runOwedPassIfDue(trigger: trigger.hasSuffix(waited) ? trigger : trigger + waited)
     }
 
     /// One line per owed pass, when it is recorded on a page that is shown: the line a device log needs

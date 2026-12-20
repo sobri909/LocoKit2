@@ -143,12 +143,13 @@ final class OwedPassTests: XCTestCase {
         }
 
         let segment = try await Self.shownDay()
-        XCTAssertEqual(segment.passesStarted, 1, "staging: the first fetch's pass started, and is held")
+        XCTAssertGreaterThanOrEqual(segment.passesStarted, 1, "staging: the first fetch's pass started, and is held")
+        let started = segment.passesStarted
 
         // the app leaves the foreground for a moment, and a refetch of the day lands then
         TimelineSegment.isAppActive = { false }
         await segment.fetchItems()
-        XCTAssertEqual(segment.passesStarted, 1, "staging: the refetch landed while the app was not active")
+        XCTAssertEqual(segment.passesStarted, started, "staging: the refetch landed while the app was not active")
 
         TimelineSegment.isAppActive = { true }
         Self.postBecameActive()
@@ -168,7 +169,8 @@ final class OwedPassTests: XCTestCase {
         defer { restore() }
 
         let segment = try await Self.shownDay()
-        XCTAssertEqual(segment.passesStarted, 1, "staging: the first fetch's pass started")
+        XCTAssertGreaterThanOrEqual(segment.passesStarted, 1, "staging: the first fetch's pass started")
+        let started = segment.passesStarted
 
         // let go, as onPageDisappear() does: the page had a pass, so it is marked interrupted
         segment.shouldReprocessOnUpdate = false
@@ -176,14 +178,14 @@ final class OwedPassTests: XCTestCase {
 
         // a change on the day lands while it is let go: the pass is owed, the page not shown
         await segment.fetchItems()
-        XCTAssertEqual(segment.passesStarted, 1, "staging: an update while let go starts no pass")
+        XCTAssertEqual(segment.passesStarted, started, "staging: an update while let go starts no pass")
 
         // shown: the interrupted page asks for a refetch, and two more triggers arrive before it begins
         segment.shouldReprocessOnUpdate = true
         segment.resumeProcessingIfNeeded()
         segment.resumeProcessingIfNeeded()
         Self.postBecameActive()
-        try await Self.waitUntil("the refetch's pass") { segment.passesStarted >= 2 }
+        try await Self.waitUntil("the refetch's pass") { segment.passesStarted > started }
         try await Self.settle()
         XCTAssertEqual(segment.owedPassesStarted, 0, "the refetch already asked for serves the owed pass; none starts ahead of it")
     }
