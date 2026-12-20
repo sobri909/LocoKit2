@@ -43,21 +43,38 @@ public final class TimelineSegment: Sendable {
     private var loggedInactiveSkip = false
 
     /// BIG-1137: why the newest fetch's classify and process pass did not start, while it hasn't. Set
-    /// where `update(from:)` returns without starting the pass, cleared whenever a pass starts. A past
-    /// day's items don't change by themselves, so no later update comes to run it: the pass is run from
-    /// the loaded items once the page is shown with the app active (`runOwedPassIfDue(trigger:)`).
-    /// Not `processingInterrupted`, which says a pass that had started was cancelled, and is served by
-    /// a refetch.
+    /// where `update(from:)` returns at either of its guards (the page not shown, the app not active),
+    /// cleared whenever a pass starts. A fetch cancelled mid-flight returns before the guards and leaves
+    /// the mark as it was. A past day's items don't change by themselves, so no later update comes to
+    /// run it: the pass is run from the loaded items once the page is shown with the app active
+    /// (`runOwedPassIfDue(trigger:)`). Not `processingInterrupted`, which says a pass that had started
+    /// was cancelled, and is served by a refetch.
     @ObservationIgnored
     private var owedPass: OwedPass?
 
     @ObservationIgnored
     private var loggedOwedPass = false
 
-    /// BIG-1137: an owed pass is left to a fetch in flight, whose update starts the pass or records
-    /// it owed again.
+    /// BIG-1137: an owed pass waits for a fetch in flight or asked for (whose update starts the pass
+    /// or records it owed again) and for a pass already running (left to finish, as an update that
+    /// skips leaves it); `deferredOwedTrigger` keeps the trigger that met one, and it is tried again
+    /// when that ends, since a fetch can also end without deciding (cancelled by a newer change, or
+    /// failed). `processingTask` can't say whether a pass is running: it is never set back to nil when
+    /// one finishes; the generation tells the current pass from one a newer start has cancelled.
     @ObservationIgnored
     private var fetchInFlight = false
+
+    @ObservationIgnored
+    private var refetchPending = false
+
+    @ObservationIgnored
+    private var passRunning = false
+
+    @ObservationIgnored
+    private var passGeneration = 0
+
+    @ObservationIgnored
+    private var deferredOwedTrigger: String?
 
     @ObservationIgnored
     nonisolated(unsafe)
@@ -84,6 +101,10 @@ public final class TimelineSegment: Sendable {
     /// BIG-1137: the notification that says the app has become active. A seam for the tests, which
     /// post their own name rather than UIKit's; the app never replaces it.
     static var becameActiveNotification = UIApplication.didBecomeActiveNotification
+
+    /// BIG-1137: awaited at the start of every pass, before classify. A seam for the tests, which hold
+    /// a pass running with it; the app never sets it.
+    static var passWillRun: (@MainActor () async -> Void)?
 
     private let updateDebouncer = Debouncer()
 
@@ -122,7 +143,9 @@ public final class TimelineSegment: Sendable {
         }
         if processingInterrupted, shouldReprocessOnUpdate {
             processingInterrupted = false
-            // the refetch's update starts the pass, which serves an owed one too
+            // the refetch's update starts the pass, which serves an owed one too; until it begins, an
+            // owed pass waits for it (BIG-1137)
+            refetchPending = true
             Task { await fetchItems() }
             return
         }
@@ -153,7 +176,8 @@ public final class TimelineSegment: Sendable {
     // MARK: - Private
 
     /// BIG-1137: an owed pass on a page already shown runs when the app becomes active. Block form on
-    /// the main queue, as AppGroup observes the same notification: UIKit posts it on the main thread.
+    /// the main queue: UIKit posts the notification on the main thread, and the main queue makes that
+    /// the main actor the block assumes.
     private func setupActivationObserver() {
         activationObserver = NotificationCenter.default.addObserver(
             forName: Self.becameActiveNotification, object: nil, queue: .main
@@ -179,6 +203,7 @@ public final class TimelineSegment: Sendable {
 
     /// Internal rather than private so that the tests can refetch as an observed change would (BIG-1137).
     func fetchItems() async {
+        refetchPending = false
         guard let handle = OperationRegistry.startOperation(
             .timeline,
             operation: "TimelineSegment.fetchItems()",
@@ -190,11 +215,17 @@ public final class TimelineSegment: Sendable {
             if logDuplicateSkip(.fetch) {
                 Log.info("Skipping duplicate TimelineSegment.fetchItems() (\(dateRange.start.formatted(date: .abbreviated, time: .omitted)))", subsystem: .timeline)
             }
+            // BIG-1137: this segment's own fetch in flight tries a waiting owed pass when it ends;
+            // a fetch of the same range held by another segment won't
+            if !fetchInFlight { runDeferredOwedTrigger() }
             return
         }
         defer { OperationRegistry.endOperation(handle) }
         fetchInFlight = true
-        defer { fetchInFlight = false }
+        defer {
+            fetchInFlight = false
+            runDeferredOwedTrigger()
+        }
 
         let start = Date()
         do {
@@ -306,6 +337,11 @@ public final class TimelineSegment: Sendable {
         }
         loggedInactiveSkip = false
 
+        // BIG-1137: an owed line already in the log, then a pass this update starts: without this line
+        // the log would read as an owed pass that never ran
+        if let owedPass, loggedOwedPass {
+            Log.info("TimelineSegment: owed classify/process pass for \(dateRange.start.formatted(date: .abbreviated, time: .omitted)) runs in a new fetch's pass, \(newItems.count) items: \(owedPass.rawValue) (BIG-1137)", subsystem: .timeline)
+        }
         startPass(newItems: newItems, oldItems: oldItems)
     }
 
@@ -318,21 +354,38 @@ public final class TimelineSegment: Sendable {
 
         updateHealthIfNeeded(for: newItems)
 
+        passGeneration += 1
+        let generation = passGeneration
+        passRunning = true
         processingTask?.cancel()
         processingTask = Task {
+            if let hold = Self.passWillRun { await hold() }
             await classify(items: newItems)
             await processItems(newItems, oldItems: oldItems)
+            passEnded(generation)
         }
     }
 
+    /// BIG-1137: the current pass has ended, finished or cancelled by `cancelProcessing()`; an owed pass
+    /// that waited for it is tried again. A pass a newer start cancelled is not the current one.
+    private func passEnded(_ generation: Int) {
+        guard generation == passGeneration else { return }
+        passRunning = false
+        runDeferredOwedTrigger()
+    }
+
     /// BIG-1137: run the pass the newest fetch skipped, from its loaded items, once the page is shown
-    /// with the app active. Called when the page is shown and when the app becomes active; never starts
-    /// a pass while the app is not active, for a page not shown, or while a fetch is in flight (that
-    /// fetch's update decides). `oldItems` empty, as for a page's first fetch: the skipped update may
+    /// with the app active. Called when the page is shown, when the app becomes active, and when a fetch
+    /// or a pass it waited for ends; never starts a pass while the app is not active, for a page not
+    /// shown, while a fetch is in flight or asked for (that fetch's update decides), or while a pass is
+    /// running (left to finish). `oldItems` empty, as for a page's first fetch: the skipped update may
     /// have had older items, but processing then compares against nothing and processes.
     private func runOwedPassIfDue(trigger: String) {
         guard let owedPass, shouldReprocessOnUpdate, let timelineItems else { return }
-        guard !fetchInFlight else { return }
+        guard !fetchInFlight, !refetchPending, !passRunning else {
+            deferredOwedTrigger = trigger
+            return
+        }
         guard Self.isAppActive() else {
             logOwedPassOnce(items: timelineItems.count)
             return
@@ -342,6 +395,13 @@ public final class TimelineSegment: Sendable {
         Log.info("TimelineSegment: owed classify/process pass running for \(dateRange.start.formatted(date: .abbreviated, time: .omitted)), \(timelineItems.count) items, \(sampleCount) samples: \(owedPass.rawValue); \(trigger) (BIG-1137)", subsystem: .timeline)
         owedPassesStarted += 1
         startPass(newItems: timelineItems, oldItems: [])
+    }
+
+    /// BIG-1137: a trigger that met a fetch or a running pass, tried again now that it has ended.
+    private func runDeferredOwedTrigger() {
+        guard let trigger = deferredOwedTrigger else { return }
+        deferredOwedTrigger = nil
+        runOwedPassIfDue(trigger: "\(trigger), then waited for a fetch or a running pass")
     }
 
     /// One line per owed pass, when it is recorded on a page that is shown: the line a device log needs

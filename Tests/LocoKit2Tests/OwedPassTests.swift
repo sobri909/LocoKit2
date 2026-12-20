@@ -30,6 +30,10 @@ final class OwedPassTests: XCTestCase {
 
     private static let becameActive = Notification.Name("OwedPassTests.becameActive")
 
+    /// While true, a pass held by `TimelineSegment.passWillRun` waits at its start.
+    @MainActor
+    private static var passHeld = false
+
     override func setUp() async throws {
         _ = TimelineTestFixtures.migrated
     }
@@ -110,15 +114,78 @@ final class OwedPassTests: XCTestCase {
         let segment = try await Self.shownDay()
         XCTAssertEqual(segment.passesStarted, 0, "staging: the first update landed while the app was not active")
 
-        // the app is active, and a change on the day refetches it before either trigger has fired
+        // the app is active, and a change on the day refetches it before either trigger has fired. If
+        // another test class has attached the timeline observer, its own refetch of this day may hold the
+        // fetch and refuse this one as a duplicate; either refetch's update starts the pass.
         TimelineSegment.isAppActive = { true }
         await segment.fetchItems()
-        XCTAssertEqual(segment.passesStarted, 1, "staging: the refetch's update started the day's pass")
+        try await Self.waitUntil("the refetch's pass") { segment.passesStarted >= 1 }
 
         Self.postBecameActive()
         segment.resumeProcessingIfNeeded()
         try await Self.settle()
         XCTAssertEqual(segment.owedPassesStarted, 0, "a pass already started is not started again by the owed mark")
+    }
+
+    /// A pass already running when the mark is set is left to finish: the owed pass waits for it, then
+    /// runs (review 1b). The running pass is held at its start by `TimelineSegment.passWillRun`.
+    @MainActor
+    func testAnOwedPassWaitsForAPassAlreadyRunningAndRunsWhenItEnds() async throws {
+        let restore = Self.stageAppState(active: true)
+        defer { restore() }
+        Self.passHeld = true
+        TimelineSegment.passWillRun = {
+            while OwedPassTests.passHeld && !Task.isCancelled { try? await Task.sleep(for: .milliseconds(50)) }
+        }
+        defer {
+            TimelineSegment.passWillRun = nil
+            Self.passHeld = false
+        }
+
+        let segment = try await Self.shownDay()
+        XCTAssertEqual(segment.passesStarted, 1, "staging: the first fetch's pass started, and is held")
+
+        // the app leaves the foreground for a moment, and a refetch of the day lands then
+        TimelineSegment.isAppActive = { false }
+        await segment.fetchItems()
+        XCTAssertEqual(segment.passesStarted, 1, "staging: the refetch landed while the app was not active")
+
+        TimelineSegment.isAppActive = { true }
+        Self.postBecameActive()
+        segment.resumeProcessingIfNeeded()
+        try await Self.settle()
+        XCTAssertEqual(segment.owedPassesStarted, 0, "an owed pass must not start while a pass is running")
+
+        Self.passHeld = false
+        try await Self.waitUntil("the owed pass after the running pass ended") { segment.owedPassesStarted == 1 }
+    }
+
+    /// A page interrupted mid-pass and shown again asks for a refetch; a second trigger before that
+    /// refetch begins leaves the owed pass to it rather than starting one ahead of it (review 1a).
+    @MainActor
+    func testAnOwedPassWaitsForTheRefetchAShownInterruptedPageAskedFor() async throws {
+        let restore = Self.stageAppState(active: true)
+        defer { restore() }
+
+        let segment = try await Self.shownDay()
+        XCTAssertEqual(segment.passesStarted, 1, "staging: the first fetch's pass started")
+
+        // let go, as onPageDisappear() does: the page had a pass, so it is marked interrupted
+        segment.shouldReprocessOnUpdate = false
+        segment.cancelProcessing()
+
+        // a change on the day lands while it is let go: the pass is owed, the page not shown
+        await segment.fetchItems()
+        XCTAssertEqual(segment.passesStarted, 1, "staging: an update while let go starts no pass")
+
+        // shown: the interrupted page asks for a refetch, and two more triggers arrive before it begins
+        segment.shouldReprocessOnUpdate = true
+        segment.resumeProcessingIfNeeded()
+        segment.resumeProcessingIfNeeded()
+        Self.postBecameActive()
+        try await Self.waitUntil("the refetch's pass") { segment.passesStarted >= 2 }
+        try await Self.settle()
+        XCTAssertEqual(segment.owedPassesStarted, 0, "the refetch already asked for serves the owed pass; none starts ahead of it")
     }
 
     // MARK: - The pass skipped because the page was not shown
