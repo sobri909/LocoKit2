@@ -121,6 +121,62 @@ final class OwedPassTests: XCTestCase {
         XCTAssertEqual(segment.owedPassesStarted, 0, "a pass already started is not started again by the owed mark")
     }
 
+    // MARK: - The pass skipped because the page was not shown
+
+    /// The ticket's 18 December case, as seen on a simulator (cold launch, then the previous-day
+    /// button): a preloaded neighbour's segment is made with shouldReprocessOnUpdate off, its view model
+    /// built by the pager with no onAppear, and its fetch lands before the page is shown, so its update
+    /// returns at the first guard; showing it refetched nothing. With the fix, showing it runs the
+    /// pass, once.
+    @MainActor
+    func testAPageFetchedBeforeItWasShownRunsItsPassOnceWhenShown() async throws {
+        let restore = Self.stageAppState(active: true)
+        defer { restore() }
+
+        let segment = try await Self.preloadedDay()
+        XCTAssertEqual(segment.passesStarted, 0, "staging: a page not yet shown starts no pass")
+
+        // shown, as onPageAppear() shows it
+        segment.shouldReprocessOnUpdate = true
+        segment.resumeProcessingIfNeeded()
+        try await Self.waitUntil("the owed pass when the page is shown") { segment.owedPassesStarted == 1 }
+
+        segment.resumeProcessingIfNeeded()
+        Self.postBecameActive()
+        try await Self.settle()
+        XCTAssertEqual(segment.owedPassesStarted, 1, "an owed pass runs once: its own start spends the mark")
+    }
+
+    /// A page preloaded and shown before the app counts as active (a return to the foreground): the
+    /// pass waits for the app to be active, then runs once.
+    @MainActor
+    func testAPagePreloadedAndShownBeforeTheAppWasActiveRunsItsPassWhenActive() async throws {
+        let restore = Self.stageAppState(active: false)
+        defer { restore() }
+
+        let segment = try await Self.preloadedDay()
+        segment.shouldReprocessOnUpdate = true
+        segment.resumeProcessingIfNeeded()
+        try await Self.settle()
+        XCTAssertEqual(segment.passesStarted, 0, "no pass may start while the app is not active")
+
+        TimelineSegment.isAppActive = { true }
+        Self.postBecameActive()
+        try await Self.waitUntil("the owed pass after the app became active") { segment.owedPassesStarted == 1 }
+    }
+
+    /// A segment never shown (a week page, a neighbour swiped past) starts no pass, whatever the app does.
+    @MainActor
+    func testAPageNeverShownStartsNoPass() async throws {
+        let restore = Self.stageAppState(active: true)
+        defer { restore() }
+
+        let segment = try await Self.preloadedDay()
+        Self.postBecameActive()
+        try await Self.settle()
+        XCTAssertEqual(segment.passesStarted, 0, "a page that is not shown must not run a pass")
+    }
+
     // MARK: - Helpers
 
     /// Sets the app's state and the activation notification for one test; returns the restore.
@@ -149,6 +205,17 @@ final class OwedPassTests: XCTestCase {
         let segment = TimelineSegment(dateRange: range)
         segment.shouldReprocessOnUpdate = true
         segment.resumeProcessingIfNeeded()
+        try await waitUntil("the segment's first load") { segment.timelineItems?.count == 1 }
+        try await settle()
+        return segment
+    }
+
+    /// A day of its own holding one short visit, and a segment for it that is not shown, as the pager
+    /// preloads a neighbour; returned once its first fetch has landed and settled.
+    @MainActor
+    private static func preloadedDay() async throws -> TimelineSegment {
+        let range = try await makeDay()
+        let segment = TimelineSegment(dateRange: range)
         try await waitUntil("the segment's first load") { segment.timelineItems?.count == 1 }
         try await settle()
         return segment

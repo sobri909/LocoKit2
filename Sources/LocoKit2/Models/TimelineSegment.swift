@@ -73,6 +73,7 @@ public final class TimelineSegment: Sendable {
 
     private enum OwedPass: String {
         case appNotActive = "its update landed while the app was not active"
+        case pageNotShown = "its update landed while the page was not shown"
     }
 
     /// BIG-1137: whether the app counts as active, read at every point this segment decides whether
@@ -280,8 +281,15 @@ public final class TimelineSegment: Sendable {
 
         if Task.isCancelled { return }
         
-        // early return if we're not supposed to modify the items at all
-        guard shouldReprocessOnUpdate else { return }
+        // early return if we're not supposed to modify the items at all. BIG-1137: a preloaded page's
+        // fetch lands here before the page is shown (its view model starts every segment with this off,
+        // and the page's onAppear turns it on), and showing it refetches nothing; so the pass is owed,
+        // and runs when the page is shown with the app active. Not logged here: every preloaded page
+        // and every week page lands here, and only a page that is then shown owes anything.
+        guard shouldReprocessOnUpdate else {
+            owedPass = .pageNotShown
+            return
+        }
         guard Self.isAppActive() else {
             // BIG-789: on a slow day view the load outlives the foreground session that started
             // it, and nothing was classified or processed for days with no line saying why.
