@@ -59,11 +59,20 @@ extension Array where Element: AdditiveArithmetic {
     }
 }
 
-extension Array where Element: Hashable {
+extension Array where Element: Hashable & RawRepresentable, Element.RawValue: Comparable {
+    /// The most frequent element. A tie goes to the lower raw value, so the answer depends only on
+    /// what the array holds: the same in every pass, in every process and for any order of the
+    /// elements. It used to be `Dictionary.max` alone, which breaks a tie by the dictionary's hash
+    /// order, and that order differs between processes and can differ between two dictionaries built
+    /// the same way. The one caller is a trip's type from its samples' types (BIG-614 review).
     func mode() -> Element? {
-        return self.reduce(into: [:]) { counts, element in
+        let counts = self.reduce(into: [Element: Int]()) { counts, element in
             counts[element, default: 0] += 1
-        }.max(by: { $0.value < $1.value })?.key
+        }
+        return counts.max { lhs, rhs in
+            if lhs.value != rhs.value { return lhs.value < rhs.value }
+            return lhs.key.rawValue > rhs.key.rawValue
+        }?.key
     }
 }
 

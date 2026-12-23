@@ -65,6 +65,13 @@ public struct TimelineItemTrip: FetchableRecord, PersistableRecord, Identifiable
         }
     }
 
+    /// The classified type alone, by the same rule as `update(from:)`, for a caller that has just
+    /// written sample types and wants the row to agree in the same write (`classifySamples`, BIG-614).
+    /// Distance, speed and the confirmed type stay `update(from:)`'s.
+    mutating func updateClassifiedActivityType(from samples: [LocomotionSample]) {
+        classifiedActivityType = Self.calculateModeActivityType(from: samples)
+    }
+
     public mutating func updateUncertainty(from results: ClassifierResults) {
         // If we have a confirmed type, we can't be uncertain
         guard confirmedActivityType == nil else {
@@ -99,7 +106,16 @@ public struct TimelineItemTrip: FetchableRecord, PersistableRecord, Identifiable
         let movingActivityTypes = activityTypes.filter(\.isMovingType)
 
         // prefer mode moving type
-        return movingActivityTypes.mode() ?? activityTypes.mode()
+        if let movingMode = movingActivityTypes.mode() { return movingMode }
+
+        // none moving: stationary takes a tie. `mode()` gives a tie to the lower raw value, which
+        // among the non-moving types would be unknown or bogus (BIG-614 review, second look)
+        guard let mode = activityTypes.mode() else { return nil }
+        if mode != .stationary {
+            let modeCount = activityTypes.count(where: { $0 == mode })
+            if activityTypes.count(where: { $0 == .stationary }) == modeCount { return .stationary }
+        }
+        return mode
     }
 
     private static func calculateConfirmedActivityType(from samples: [LocomotionSample]) -> ActivityType? {
