@@ -223,9 +223,22 @@ public struct ActivityTypesModel: FetchableRecord, PersistableRecord, Identifiab
     public func classify(_ sample: LocomotionSample) async -> ClassifierResults? {
         if MLModelCache.isMarkedUnavailable(filename: filename) { return nil }
 
+        // BIG-614: a failure inside a background pass is marked for passes only (`MLModelCache`)
+        let isBackgroundPass = BackgroundClassifier.isPassRunning
+        if isBackgroundPass, MLModelCache.isMarkedUnavailableInBackground(filename: filename) { return nil }
+
         let predictor: ModelPredictor
         do {
             guard let p = try MLModelCache.predictorFor(filename: filename) else {
+                // BIG-614: `predictorFor` reads several load errors as "no file". In a background
+                // pass a file that is on disk and would not load is set aside for passes only, with
+                // no rebuild asked for: the foreground finds out for itself whether it is bad.
+                if isBackgroundPass, FileManager.default.fileExists(atPath: MLModelCache.getModelURLFor(filename: filename).path) {
+                    MLModelCache.markUnavailableInBackground(filename: filename)
+                    Log.error("ActivityTypesModel.classify: model file would not load in a background pass: \(filename)", subsystem: .activitytypes)
+                    return nil
+                }
+
                 MLModelCache.markUnavailable(filename: filename)
                 // a model that has never been built has no file yet, which is expected; a
                 // file that WAS built (accuracyScore is set only by a successful build, and
@@ -241,6 +254,14 @@ public struct ActivityTypesModel: FetchableRecord, PersistableRecord, Identifiab
             }
             predictor = p
         } catch {
+            // in a background pass: set aside for passes, and no rebuild asked for; the
+            // foreground finds out for itself whether the file is bad (BIG-614)
+            if isBackgroundPass {
+                MLModelCache.markUnavailableInBackground(filename: filename)
+                Log.error(error, subsystem: .activitytypes)
+                return nil
+            }
+
             // an unreadable or corrupt file: same treatment as missing, so it is rebuilt
             // rather than retried on every sample (BIG-791 review)
             MLModelCache.markUnavailable(filename: filename)
@@ -278,6 +299,24 @@ public struct ActivityTypesModel: FetchableRecord, PersistableRecord, Identifiab
             switch outcome {
             case .answered(let results):
                 return results
+            case .timedOut where !Task.isCancelled && isBackgroundPass:
+                // BIG-614: in a background pass the mark is for passes only. The process can be
+                // suspended in the middle of a prediction, and when it comes back the 30 seconds
+                // have passed whatever the model did. The loaded model is still let go: if the
+                // prediction really is hung, the next caller must get a fresh copy and not queue
+                // behind it on the same `ModelPredictor`. After a mere suspension that costs the
+                // foreground one reload.
+                Log.info("CoreML prediction timed out in a background pass (\(modelFilename)), leaving it to the foreground for an hour", subsystem: .activitytypes)
+                MLModelCache.invalidateModelFor(filename: modelFilename)
+                MLModelCache.markUnavailableInBackground(filename: modelFilename)
+                return nil
+            case .failed where isBackgroundPass:
+                // a prediction that threw: in the foreground that is no answer from this model,
+                // and the models below it answer. A pass gives the sample no answer at all (the
+                // lesser one would be cached and served to the foreground), which the mark tells
+                // `ActivityClassifier.results(for:)`.
+                MLModelCache.markUnavailableInBackground(filename: modelFilename)
+                return nil
             case .timedOut where !Task.isCancelled:
                 // the mark keeps a slow model from being retried on every sample of every
                 // pass now that nothing caches its non-answer; a rebuild clears it

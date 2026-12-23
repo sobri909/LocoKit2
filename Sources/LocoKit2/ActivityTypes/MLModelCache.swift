@@ -34,6 +34,30 @@ public enum MLModelCache {
         unavailableMarks[filename] = .now
     }
 
+    // MARK: - Background marks (BIG-614)
+
+    /// Models that failed inside a background pass: a prediction that timed out there, or a file
+    /// that threw on loading. Kept apart from `unavailableMarks` because a failure in the
+    /// background says little about the foreground (the process may have been suspended in the
+    /// middle of a prediction, which reads as a timeout), and a shared mark would have the
+    /// foreground skip a good model for an hour and cache lesser results. Only passes read these.
+    private static var backgroundUnavailableMarks: [String: Date] = [:]
+
+    static func isMarkedUnavailableInBackground(filename: String) -> Bool {
+        guard let marked = backgroundUnavailableMarks[filename] else { return false }
+        return marked.age < unavailableRetryInterval
+    }
+
+    static func markUnavailableInBackground(filename: String) {
+        backgroundUnavailableMarks[filename] = .now
+    }
+
+    /// Drops every loaded model whose filename is not in `filenames` (BIG-614,
+    /// `ActivityClassifier.releasePredictorsNotInUse`).
+    static func keepOnly(filenames: Set<String>) {
+        loadedModels = loadedModels.filter { filenames.contains($0.key) }
+    }
+
     nonisolated
     public static let modelsDir: URL = {
         return try! FileManager.default
@@ -49,7 +73,11 @@ public enum MLModelCache {
 
         do {
             let modelURL = getModelURLFor(filename: filename)
-            let newModel = try MLModel(contentsOf: modelURL)
+            // BIG-614: predictions now also run in the background, where the GPU is not available
+            // to an app. These are boosted-tree models, which Core ML runs on the CPU in any case.
+            let configuration = MLModelConfiguration()
+            configuration.computeUnits = .cpuOnly
+            let newModel = try MLModel(contentsOf: modelURL, configuration: configuration)
             let predictor = ModelPredictor(newModel)
             loadedModels[filename] = predictor
             unavailableMarks.removeValue(forKey: filename)

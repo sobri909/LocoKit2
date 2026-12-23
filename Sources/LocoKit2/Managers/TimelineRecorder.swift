@@ -228,7 +228,13 @@ public enum TimelineRecorder {
             await recordSample()
 
             if let currentItemId {
-                Task { await TimelineProcessor.processFrom(itemId: currentItemId) }
+                Task {
+                    // BIG-614: the trips just recorded get their types first, so that this
+                    // processing pass scores them as typed. Waits a few seconds at most, and does
+                    // nothing with the app open.
+                    await BackgroundClassifier.runPassBeforeSleepProcessing()
+                    await TimelineProcessor.processFrom(itemId: currentItemId)
+                }
             }
         }
 
@@ -347,6 +353,12 @@ public enum TimelineRecorder {
 
             await processSample(sample)
 
+            // BIG-614: activity types for trips while in the background, a pass a minute at
+            // most and never during sleep (`BackgroundClassifier`)
+            if BackgroundClassifier.passIsDue, await loco.recordingState == .recording {
+                BackgroundClassifier.startPassIfDue()
+            }
+
             // reset the fallback
             await startFallbackSampleTimer()
 
@@ -400,6 +412,7 @@ public enum TimelineRecorder {
                     $0.timelineItemId = workingItem.id
                 }
             }
+            if previouslyMoving { BackgroundClassifier.note(tripId: workingItem.id) }
         } catch {
             Log.error(error, subsystem: .database)
         }
@@ -432,6 +445,7 @@ public enum TimelineRecorder {
                     $0.timelineItemId = newItem.id
                 }
             }
+            if !newItem.isVisit { BackgroundClassifier.note(tripId: newItem.id) }
 
         } catch {
             Log.error(error, subsystem: .database)

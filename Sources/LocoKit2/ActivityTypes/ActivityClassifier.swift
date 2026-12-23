@@ -29,8 +29,9 @@ public enum ActivityClassifier {
             return cached
         }
 
-        // no Core ML in background plz
-        if await UIApplication.shared.applicationState == .background { return nil }
+        // no Core ML in background plz, except for the background pass (BIG-614, `BackgroundClassifier`)
+        let isBackgroundPass = BackgroundClassifier.isPassRunning
+        if !isBackgroundPass, await BackgroundClassifier.appIsInBackground() { return nil }
 
         // make sure have suitable classifiers
         if let coordinate = sample.location?.coordinate {
@@ -46,7 +47,14 @@ public enum ActivityClassifier {
         for classifier in classifiers {
             // nil = no answer from this model (file missing, load failed, timed out, cancelled);
             // skip it rather than merge an empty result in (BIG-791)
-            guard let results = await classifier.classify(sample) else { continue }
+            guard let results = await classifier.classify(sample) else {
+                // BIG-614: a model that has failed in a background pass (a prediction that timed
+                // out, a file that would not load) gives the pass no answer for this sample at all.
+                // A lesser answer from the models below it would be cached, and the foreground,
+                // where that model may be fine, would be served it.
+                if isBackgroundPass, MLModelCache.isMarkedUnavailableInBackground(filename: classifier.filename) { return nil }
+                continue
+            }
 
             if combinedResults == nil {
                 combinedResults = results
@@ -88,9 +96,14 @@ public enum ActivityClassifier {
     public static func results(for samples: [LocomotionSample], timeout: TimeInterval? = nil) async -> (combinedResults: ClassifierResults?, perSampleResults: [String: ClassifierResults])? {
         if samples.isEmpty { return nil }
 
-        // no Core ML in background plz
-        if await UIApplication.shared.applicationState == .background { return nil }
-        
+        // no Core ML in background plz, except for the background pass (BIG-614, `BackgroundClassifier`)
+        let isBackgroundPass = BackgroundClassifier.isPassRunning
+        if !isBackgroundPass, await BackgroundClassifier.appIsInBackground() { return nil }
+
+        // builds that a background pass asked for and could not have: the first classify with the
+        // app open starts them, which is when they would have started before there was such a pass
+        if !isBackgroundPass { ActivityTypesManager.startDeferredImmediateUpdates() }
+
         guard let handle = OperationRegistry.startOperation(
             .activityTypes,
             operation: "ActivityClassifier.results(for:timeout:)",
@@ -120,7 +133,7 @@ public enum ActivityClassifier {
                 // guard runs once, at entry). The latter must not become a partial combined
                 // result written onto the trip's uncertainty.
                 if Task.isCancelled { return nil }
-                if await UIApplication.shared.applicationState == .background { return nil }
+                if !isBackgroundPass, await BackgroundClassifier.appIsInBackground() { return nil }
                 continue
             }
 
@@ -209,6 +222,14 @@ public enum ActivityClassifier {
     public static func clearModels() {
         models = [:]
         cache.removeAllObjects()
+    }
+
+    /// BIG-614: lets go of loaded models other than the current region's. A background pass calls
+    /// this when it has typed something: a long drive crosses many model regions, the process may
+    /// live for days, and `MLModelCache` otherwise keeps every model it has loaded. A model let go
+    /// is loaded again when a sample needs it.
+    static func releasePredictorsNotInUse() {
+        MLModelCache.keepOnly(filenames: Set(models.values.map(\.filename)))
     }
 
 }

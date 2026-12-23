@@ -231,8 +231,43 @@ public enum ActivityTypesManager {
             let geoKey = model.geoKey
             Task(priority: .utility) {
                 defer { OperationRegistry.endOperation(slot) }
+
+                // BIG-614: an immediate build is foreground work (up to 250k samples fetched and a
+                // model trained). Nothing asked for one in the background while the classifier
+                // refused to run there; the background pass now can, by meeting a region with no
+                // model file. The check is here, and not in the pass, so that it holds for every
+                // caller. The model keeps `needsUpdate`, and the next classify with the app open
+                // starts the build (`startDeferredImmediateUpdates`).
+                if await BackgroundClassifier.appIsInBackground() {
+                    deferredImmediateUpdates.insert(geoKey)
+                    Log.info("ActivityTypesManager: immediate update of [\(geoKey)] left for the foreground", subsystem: .activitytypes)
+                    return
+                }
+
                 await updateModel(geoKey: geoKey)
             }
+        }
+    }
+
+    /// Models whose immediate build was asked for with the app in the background (BIG-614).
+    private(set) static var deferredImmediateUpdates: Set<String> = []
+
+    /// Asks again for the builds left by `processModelUpdate` in the background. Called by the
+    /// classifier at each foreground batch; with nothing deferred it is one check.
+    ///
+    /// Without this a deferred build would wait out the hour for which a model with no file is set
+    /// aside (`MLModelCache.unavailableMarks`): the background pass has already spent that model's
+    /// one ask of the hour. Highest depth first, as the classifier asks, since one immediate build
+    /// runs at a time and the rest wait for the scheduled updates, as they do in the foreground.
+    static func startDeferredImmediateUpdates() {
+        if deferredImmediateUpdates.isEmpty { return }
+
+        let geoKeys = deferredImmediateUpdates.sorted(by: >)
+        deferredImmediateUpdates.removeAll()
+
+        for geoKey in geoKeys {
+            guard let model = try? Database.pool.read({ try ActivityTypesModel.fetchOne($0, key: geoKey) }) else { continue }
+            processModelUpdate(model: model, fileMissing: true)
         }
     }
 
