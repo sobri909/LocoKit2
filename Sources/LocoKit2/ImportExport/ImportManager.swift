@@ -524,7 +524,10 @@ public enum ImportManager {
         if FileManager.default.isUbiquitousItem(at: sourceURL) {
             Log.info("ImportManager: Requesting iCloud download for backup directory", subsystem: .importing)
             try? FileManager.default.startDownloadingUbiquitousItem(at: sourceURL)
-            for subdir in ["places", "samples", "items", "notes"] {
+            // each folder gets its own request, so its listing is asked for before the enumeration below.
+            // "notes" and "favourite-days" are the app's extension folders (BIG-1146: favourite-days was
+            // not asked for). a backup without one names a path that doesn't exist, which the try? swallows.
+            for subdir in ["places", "samples", "items", "notes", "favourite-days"] {
                 let subdirURL = sourceURL.appendingPathComponent(subdir, isDirectory: true)
                 try? FileManager.default.startDownloadingUbiquitousItem(at: subdirURL)
             }
