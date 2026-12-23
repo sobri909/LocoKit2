@@ -12,15 +12,38 @@ extension TimelineItem {
     public mutating func classifySamples() async {
         guard let samples else { return }
         guard let results = await ActivityClassifier.results(for: samples, timeout: 30) else { return }
+        await apply(combinedResults: results.combinedResults, perSampleResults: results.perSampleResults)
+    }
+
+    /// The write half of `classifySamples()`, apart from the classifier so that a test can hand it results.
+    ///
+    /// BIG-614: the trip row's classified type is set here, from the samples as this write leaves them,
+    /// before its uncertainty is decided. For a stored trip it used to be left for `updateFrom(samples:)`
+    /// (run when a later fetch or a processing pass finds `samplesChanged` set), and
+    /// `updateUncertainty(from:)` reads a row with no classified type as uncertain. So a trip that had
+    /// never been classified came out of its first pass with typed samples, no type on its row and still
+    /// uncertain; `updateFrom` typed the row and left the flag alone; only a second pass cleared the
+    /// flag. One pass now leaves the type and the flag as those two passes did. Distance, speed and the
+    /// confirmed type are still `updateFrom`'s alone.
+    ///
+    /// The type is computed from the samples this item was loaded with. If they have gone stale (a
+    /// sample attached or moved since the fetch), `updateFrom` recomputes the row when a sample's
+    /// stored type changed in this write, since the sample trigger sets `samplesChanged` then; where
+    /// none changed, the next classify pass over freshly fetched samples does. The row's type is a
+    /// mode with a fixed tie-break (`Array.mode()`), so once the row holds it, recomputing it from the
+    /// same samples gives the same type and writes nothing. (A tied trip typed before the tie-break was
+    /// fixed may be retyped once, by the first pass that covers it.)
+    internal mutating func apply(combinedResults: ClassifierResults?, perSampleResults: [String: ClassifierResults]) async {
+        guard let samples else { return }
         let trip = self.trip
 
         do {
-            self.samples = try await Database.pool.write { db in
+            let (writtenSamples, writtenTrip) = try await Database.pool.write { db in
                 var updatedSamples: [LocomotionSample] = []
                 for var mutableSample in samples {
                     defer { updatedSamples.append(mutableSample) }
 
-                    guard let result = results.perSampleResults[mutableSample.id] else { continue }
+                    guard let result = perSampleResults[mutableSample.id] else { continue }
                     guard let bestMatch = result.bestMatch else { continue }
 
                     if mutableSample.classifiedActivityType != bestMatch.activityType {
@@ -30,17 +53,24 @@ extension TimelineItem {
                     }
                 }
 
-                // update trip uncertainty if this is a trip and we have combined results
-                if let combinedResults = results.combinedResults {
+                // if this is a trip and we have combined results: the row's type from the samples as
+                // just written, then its uncertainty, which reads that type (BIG-614, above)
+                var updatedTrip = trip
+                if let combinedResults {
                     if var mutableTrip = trip {
                         try mutableTrip.updateChanges(db) {
+                            $0.updateClassifiedActivityType(from: updatedSamples)
                             $0.updateUncertainty(from: combinedResults)
                         }
+                        updatedTrip = mutableTrip
                     }
                 }
 
-                return updatedSamples
+                return (updatedSamples, updatedTrip)
             }
+
+            self.samples = writtenSamples
+            self.trip = writtenTrip
 
         } catch {
             Log.error(error, subsystem: .database)
