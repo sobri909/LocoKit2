@@ -32,6 +32,18 @@ import UIKit
 ///   With the app open the visit is typed too and the pull is damped. A bogus-typed sample has no
 ///   usable coordinate: at a trip's edge it stops edge stealing there, and it drops out of the
 ///   trip's distance, which the keeper tests read. The app-open pass types all of these, as before.
+/// - **A trip that is not, as a whole, a moving type.** When the combined result of a trip's eligible
+///   samples has more of its score in stationary, bogus and unknown than in the moving types,
+///   no sample type is written for it, and a row whose type the best match no longer agrees with
+///   is made uncertain. If no earlier pass typed it, such a trip reaches the processing pass at
+///   the move to sleep untyped, as every trip did before there were passes, and while it is being
+///   recorded each pass reads it again.
+/// - **Certainty it has not earned.** After a pass that got an answer and wrote it, a trip is
+///   certain only when every eligible sample was answered and the combined best match is the type
+///   the row ends up with
+///   (`TimelineItem.apply`); otherwise it is uncertain, also where the app-open pass had left it
+///   certain. The type would otherwise come from the samples written and the certainty from
+///   samples that were not.
 ///
 /// What bounds it, since it runs with nobody watching:
 /// - **Only with the app in the background.** With the app active the day list's pass does the work,
@@ -45,10 +57,13 @@ import UIKit
 ///   at the move to sleep does the rest. Each pass reads the whole trip, so the wait is also at least
 ///   a hundred times the last pass's length (`delay(afterPassOf:newestTripIsTyped:)`).
 /// - **Memory.** The trips are a list of at most `maxPendingTrips` ids held in memory, and a pass
-///   lets go of the models loaded for regions the phone has left.
+///   lets go of its own copies of the models for regions the phone has left, and of all of them
+///   at the move to sleep (but for a recording pass that outlasts the sleep entry's wait).
 /// - **No model build.** A pass that meets a region with no model file asks for a build, as any
 ///   classify does; `ActivityTypesManager.processModelUpdate` leaves an immediate build for the next
 ///   foreground classify when the app is in the background.
+/// - **Models of its own.** A pass loads its own copies of the models (`MLModelCache`), so that a
+///   prediction of its that never returns cannot hold up a classify made with the app open.
 /// - **A model that fails in a pass** (a prediction that times out or throws, a file that is there
 ///   and will not load) is set aside for passes only (`MLModelCache`'s background marks). The
 ///   foreground is not told to skip it, and a pass gives no answer for a sample that needs it, since
@@ -58,6 +73,12 @@ import UIKit
 /// limit decides the outcome but does not end the call (a task group waits for every child). A pass
 /// stuck that way stays stuck, no further pass starts in that process, and the processing pass at the
 /// move to sleep stops waiting for it (`sleepWait`, `stuckPassAge`).
+///
+/// What it says (`say`): a log line for every pass that ran, whatever it did. A skipped pass (the app
+/// not in the background, the phone constrained) says so once, and again only after an hour while it
+/// would say the same. The entry at the move to sleep says when it goes on without a pass, except
+/// when no trip is pending, which says nothing. A pass whose prediction never
+/// returns says nothing itself; the next sleep entry reports it.
 public enum BackgroundClassifier {
 
     // MARK: - The classifier's gate
@@ -161,21 +182,44 @@ public enum BackgroundClassifier {
     /// answering.
     @TimelineActor
     static func runPassBeforeSleepProcessing() async {
+        await sleepEntry()
+        // The passes' copies of the models are let go, whichever way the entry went. Not awaited:
+        // the release runs on the classifier's actor, where a model load that hangs would hold it,
+        // and this function must return. A prediction still running holds its own reference. A
+        // recording pass that outlasts the wait and then goes on can load the current region's
+        // copies again, and those stay until the next pass or sleep entry.
+        Task { await ActivityClassifier.releasePassPredictors() }
+    }
+
+    @TimelineActor
+    private static func sleepEntry() async {
         let deadline = Date.now + sleepWait
 
         if let passStarted {
-            guard passStarted.age < stuckPassAge, let currentPass else { return }
+            guard passStarted.age < stuckPassAge, let currentPass else {
+                say("BackgroundClassifier: sleep entry found a pass that began \(Int(passStarted.age)) s ago and has not returned; not waiting for it")
+                return
+            }
             await wait(for: currentPass, atMost: sleepWait)
-            if self.passStarted != nil { return }
+            if self.passStarted != nil {
+                say("BackgroundClassifier: sleep entry waited \(Int(sleepWait)) s for a pass that is still running; going on without it")
+                return
+            }
         }
 
         guard !pendingTripIds.isEmpty else { return }
 
         // a pass that ran out of budget has its wait to serve, whichever entry asks next
-        if lastPassReachedBudget, Date.now < nextPassAllowed { return }
+        if lastPassReachedBudget, Date.now < nextPassAllowed {
+            say("BackgroundClassifier: sleep pass skipped: the last pass reached its budget and its wait has not passed", isSkip: true)
+            return
+        }
 
         let pass = startPass(reason: "sleep", isFinal: true)
         await wait(for: pass, atMost: max(0, deadline.timeIntervalSinceNow))
+        if self.passStarted != nil {
+            say("BackgroundClassifier: sleep entry went on with its own pass still running")
+        }
     }
 
     @TimelineActor @discardableResult
@@ -229,10 +273,96 @@ public enum BackgroundClassifier {
 
     enum TripOutcome: Equatable {
         case typed(samples: Int, tripIsTyped: Bool)
+        case notMoving(tripIsTyped: Bool)    // answered, and not a moving type as a whole: nothing written
         case nothingToDo(tripIsTyped: Bool)  // not a live trip, or no eligible sample is untyped
         case tooEarly                        // being recorded, no type yet, too few eligible samples
         case noAnswer                        // the classifier gave nothing, with budget left
         case budgetReached
+        case fetchFailed                     // the trip could not be read; it stays pending
+        case writeFailed                     // the results could not be written; it stays pending
+    }
+
+    /// What one pass did, for its log line.
+    struct PassTally: Equatable {
+        var typedSamples = 0
+        var typedTrips = 0
+        var answeredWithNothingNew = 0
+        var notMovingAsAWhole = 0
+        var nothingUntyped = 0
+        var tooEarly = 0
+        var noAnswer = 0
+        var fetchFailed = 0
+        var writeFailed = 0
+        var budgetReached = false
+    }
+
+    static func line(reason: String, tally: PassTally, milliseconds: Int) -> String {
+        var parts = ["typed \(tally.typedSamples) samples in \(tally.typedTrips) trips"]
+        if tally.notMovingAsAWhole > 0 { parts.append("\(tally.notMovingAsAWhole) not a moving type as a whole") }
+        if tally.answeredWithNothingNew > 0 { parts.append("\(tally.answeredWithNothingNew) answered with nothing new to type") }
+        if tally.tooEarly > 0 { parts.append("\(tally.tooEarly) too early") }
+        if tally.noAnswer > 0 { parts.append("\(tally.noAnswer) with no answer") }
+        if tally.nothingUntyped > 0 { parts.append("\(tally.nothingUntyped) with nothing untyped") }
+        if tally.fetchFailed > 0 { parts.append("\(tally.fetchFailed) fetch failed") }
+        if tally.writeFailed > 0 { parts.append("\(tally.writeFailed) write failed") }
+        if tally.budgetReached { parts.append("budget reached") }
+        return "BackgroundClassifier: \(reason) pass: " + parts.joined(separator: "; ") + "; \(milliseconds) ms"
+    }
+
+    /// The last line a pass or the sleep entry had to say, logged or not (a test reads it).
+    @TimelineActor private(set) static var lastLine: String?
+    @TimelineActor private static var lastSkipLine: String?
+    @TimelineActor private static var lastSkipLogged: Date = .distantPast
+    @TimelineActor static var skipRepeatInterval: TimeInterval = 3600
+
+    /// How many lines have gone to the log (a test reads it).
+    @TimelineActor private(set) static var loggedLineCount = 0
+
+    /// Every pass says what it did. A skip (the app not in the background, the phone constrained)
+    /// is logged once and not again for `skipRepeatInterval` while the next lines would say the
+    /// same: with the app open and a trip being recorded there is a skipped pass a minute.
+    @TimelineActor
+    private static func say(_ line: String, isSkip: Bool = false) {
+        lastLine = line
+        if isSkip {
+            if line == lastSkipLine, lastSkipLogged.age < skipRepeatInterval { return }
+            lastSkipLine = line
+            lastSkipLogged = .now
+        } else {
+            lastSkipLine = nil
+        }
+        loggedLineCount += 1
+        Log.info(line, subsystem: .activitytypes)
+    }
+
+    /// More of the combined score in the moving types than in stationary, bogus and unknown. The
+    /// scores are summed by kind: the combined result is a mean per type, so the moving types split
+    /// their share between them, and stationary can be the best single match of a trip that is
+    /// mostly moving (city driving, a bus with long stops).
+    static func isMovingAsAWhole(_ combined: ClassifierResults?) -> Bool {
+        guard let combined else { return false }
+        var moving = 0.0
+        var notMoving = 0.0
+        for type in ActivityType.allCases {
+            let score = combined[type]?.score ?? 0
+            if type.isMovingType { moving += score } else { notMoving += score }
+        }
+        return moving > notMoving
+    }
+
+    static let maximumFailuresPerTrip = 3
+    @TimelineActor private static var failures: [String: Int] = [:]
+
+    /// A trip that could not be read or written stays pending for `maximumFailuresPerTrip` passes in
+    /// a row, and is then let go until the recorder gives it another sample.
+    @TimelineActor
+    private static func keepPendingAfterFailure(_ tripId: String) {
+        failures[tripId, default: 0] += 1
+        if failures[tripId, default: 0] >= maximumFailuresPerTrip {
+            failures[tripId] = nil
+            return
+        }
+        if !pendingTripIds.contains(tripId) { pendingTripIds.append(tripId) }
     }
 
     /// - Parameter isFinal: the pass at the move to sleep, which does not wait for a trip to have
@@ -244,18 +374,23 @@ public enum BackgroundClassifier {
         guard await appIsInBackground() else {
             // the pending trips are kept: a trip recorded with another day on screen is still
             // untyped when the app next goes to the background
-            if generation == passGeneration { nextPassAllowed = .now + intervalUntilTyped }
+            if generation == passGeneration {
+                nextPassAllowed = .now + intervalUntilTyped
+                say("BackgroundClassifier: \(reason) pass skipped: the app is not in the background", isSkip: true)
+            }
+            await ActivityClassifier.releasePassPredictors()
             return
         }
         guard !isDeviceConstrained() else {
             nextPassAllowed = .now + intervalUntilTyped
+            say("BackgroundClassifier: \(reason) pass skipped: Low Power Mode is on or the phone is hot", isSkip: true)
+            await ActivityClassifier.releasePassPredictors()
             return
         }
 
         let start = Date.now
         let budget = passBudget
-        var typedSamples = 0
-        var typedTrips = 0
+        var tally = PassTally()
         var attemptedTrips = 0
         var budgetReached = false
         var newestTripIsTyped = false
@@ -279,21 +414,40 @@ public enum BackgroundClassifier {
             // a reset since this pass began (a test's) owns the state now
             guard generation == passGeneration else { return }
 
+            if outcome != .fetchFailed, outcome != .writeFailed { failures[tripId] = nil }
+
             switch outcome {
             case .typed(let samples, let tripIsTyped):
                 attemptedTrips += 1
-                typedSamples += samples
-                if samples > 0 { typedTrips += 1 }
+                tally.typedSamples += samples
+                if samples > 0 { tally.typedTrips += 1 } else { tally.answeredWithNothingNew += 1 }
+                if isNewest { newestTripIsTyped = tripIsTyped }
+
+            case .notMoving(let tripIsTyped):
+                attemptedTrips += 1
+                tally.notMovingAsAWhole += 1
                 if isNewest { newestTripIsTyped = tripIsTyped }
 
             case .nothingToDo(let tripIsTyped):
+                tally.nothingUntyped += 1
                 if isNewest { newestTripIsTyped = tripIsTyped }
 
             case .noAnswer:
                 attemptedTrips += 1
+                tally.noAnswer += 1
 
             case .tooEarly:
+                tally.tooEarly += 1
                 if !pendingTripIds.contains(tripId) { pendingTripIds.append(tripId) }
+
+            case .fetchFailed:
+                tally.fetchFailed += 1
+                keepPendingAfterFailure(tripId)
+
+            case .writeFailed:
+                attemptedTrips += 1
+                tally.writeFailed += 1
+                keepPendingAfterFailure(tripId)
 
             case .budgetReached:
                 attemptedTrips += 1
@@ -309,24 +463,30 @@ public enum BackgroundClassifier {
         nextPassAllowed = .now + delay(afterPassOf: duration, newestTripIsTyped: newestTripIsTyped)
         lastPassReachedBudget = budgetReached
 
-        // one line a pass that did something: what the device check and the first weeks in the field
-        // are read from (how often, how much, how long)
-        if typedSamples > 0 || budgetReached {
-            let milliseconds = Int((duration * 1000).rounded())
-            Log.info(
-                "BackgroundClassifier: \(reason) pass typed \(typedSamples) samples in \(typedTrips) of \(attemptedTrips) trips, "
-                + "\(milliseconds) ms\(budgetReached ? ", budget reached" : "")",
-                subsystem: .activitytypes
-            )
-        }
+        // one line a pass, whatever it did: what the device check and the first weeks in the field
+        // are read from (how often, how much, how long, and why nothing when nothing)
+        tally.budgetReached = budgetReached
+        say(line(reason: reason, tally: tally, milliseconds: Int((duration * 1000).rounded())))
 
-        // a long drive crosses many model regions, and this process may live for days
-        if attemptedTrips > 0 { await ActivityClassifier.releasePredictorsNotInUse() }
+        // a long drive crosses many model regions, and this process may live for days; and a
+        // sleeping app keeps no second copy of any model
+        if isFinal {
+            await ActivityClassifier.releasePassPredictors()
+        } else if attemptedTrips > 0 {
+            await ActivityClassifier.releasePassPredictorsNotInUse()
+        }
     }
 
     @TimelineActor
     static func classify(tripId: String, budget: TimeInterval, isFinal: Bool) async -> TripOutcome {
-        guard var item = try? await TimelineItem.fetchItem(itemId: tripId, includeSamples: true),
+        let fetched: TimelineItem?
+        do {
+            fetched = try await TimelineItem.fetchItem(itemId: tripId, includeSamples: true)
+        } catch {
+            Log.error(error, subsystem: .database)
+            return .fetchFailed
+        }
+        guard var item = fetched,
               item.isTrip, !item.deleted, !item.disabled,
               let samples = item.samples else { return .nothingToDo(tripIsTyped: false) }
 
@@ -355,10 +515,30 @@ public enum BackgroundClassifier {
             return started.age >= budget ? .budgetReached : .noAnswer
         }
 
+        // the classifier gives no entry for a sample it had no answer for (a model set aside for passes)
+        let answeredEverySample = eligible.allSatisfy { results.perSampleResults[$0.id]?.bestMatch != nil }
+
+        // no sample type is written for a trip that is not a moving type as a whole (see the type's
+        // comment). `apply` with no sample results still decides the row: a car row whose best match
+        // is now stationary becomes uncertain, and a row the app-open pass typed stationary keeps
+        // its certainty. (It also recomputes the row's type from the stored sample types, which
+        // changes it only where the row was out of step with them.)
+        guard isMovingAsAWhole(results.combinedResults) else {
+            let wrote = await item.apply(
+                combinedResults: results.combinedResults, perSampleResults: [:],
+                passAnsweredEverySample: answeredEverySample
+            )
+            return wrote ? .notMoving(tripIsTyped: item.trip?.classifiedActivityType != nil) : .writeFailed
+        }
+
         // only moving types are written in the background (see the type's comment)
         let writable = results.perSampleResults.filter { $0.value.bestMatch?.activityType.isMovingType == true }
 
-        await item.apply(combinedResults: results.combinedResults, perSampleResults: writable)
+        let wrote = await item.apply(
+            combinedResults: results.combinedResults, perSampleResults: writable,
+            passAnsweredEverySample: answeredEverySample
+        )
+        guard wrote else { return .writeFailed }
 
         let typed = untyped.filter { writable[$0.id]?.bestMatch != nil }.count
         return .typed(samples: typed, tripIsTyped: item.trip?.classifiedActivityType != nil)
@@ -374,6 +554,11 @@ public enum BackgroundClassifier {
         lastPassReachedBudget = false
         passStarted = nil
         currentPass = nil
+        lastLine = nil
+        lastSkipLine = nil
+        lastSkipLogged = .distantPast
+        loggedLineCount = 0
+        failures = [:]
     }
 
 }

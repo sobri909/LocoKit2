@@ -49,7 +49,7 @@ public enum ActivityClassifier {
             // skip it rather than merge an empty result in (BIG-791)
             guard let results = await classifier.classify(sample) else {
                 // BIG-614: a model that has failed in a background pass (a prediction that timed
-                // out, a file that would not load) gives the pass no answer for this sample at all.
+                // out or threw, a file that would not load) gives the pass no answer for this sample at all.
                 // A lesser answer from the models below it would be cached, and the foreground,
                 // where that model may be fine, would be served it.
                 if isBackgroundPass, MLModelCache.isMarkedUnavailableInBackground(filename: classifier.filename) { return nil }
@@ -224,12 +224,18 @@ public enum ActivityClassifier {
         cache.removeAllObjects()
     }
 
-    /// BIG-614: lets go of loaded models other than the current region's. A background pass calls
-    /// this when it has typed something: a long drive crosses many model regions, the process may
+    /// BIG-614: lets go of the models passes have loaded, other than the current region's. A pass calls
+    /// this after any trip it attempted: a long drive crosses many model regions, the process may
     /// live for days, and `MLModelCache` otherwise keeps every model it has loaded. A model let go
     /// is loaded again when a sample needs it.
-    static func releasePredictorsNotInUse() {
-        MLModelCache.keepOnly(filenames: Set(models.values.map(\.filename)))
+    static func releasePassPredictorsNotInUse() {
+        MLModelCache.keepOnlyPassModels(filenames: Set(models.values.map(\.filename)))
+    }
+
+    /// Every model passes have loaded. The entry at the move to sleep calls this whichever way it
+    /// went, and so does a pass that finds the app open or the phone constrained.
+    static func releasePassPredictors() {
+        MLModelCache.keepOnlyPassModels(filenames: [])
     }
 
 }

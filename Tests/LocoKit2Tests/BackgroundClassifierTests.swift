@@ -15,7 +15,8 @@
 //  The app's state comes through `BackgroundClassifier.appState`.
 //
 //  What they cannot: Core ML itself, so none of the branches in `ActivityTypesModel.classify` that
-//  mark a model for passes only (a timeout, a prediction that throws, a file that will not load),
+//  mark a model for passes only on a timeout or a prediction that throws (the file that will not
+//  load is reached, with a junk model directory), nor a model loaded as a pass's own copy,
 //  nor a result that is bogus or unknown (the stand-in gives walking or stationary); the real Low
 //  Power and thermal reads; a
 //  locked phone; the recorder's calls into the pass (its sample loop is private and needs a location
@@ -480,6 +481,250 @@ final class BackgroundClassifierTests: XCTestCase {
         XCTAssertFalse(forEveryone, "a background mark must not set the model aside for the foreground")
     }
 
+    // MARK: - What a pass will not write, and the certainty it will not give (the third look's S2)
+
+    /// Twelve of thirteen samples score stationary, so the trip as a whole is not a moving type: the one
+    /// walking result is not written either, and the row stays untyped and uncertain.
+    func testTripThatIsNotAMovingTypeAsAWholeGetsNothingWritten() async throws {
+        let fake = FakeClassifier()
+        await Self.install(fake)
+        let tripId = try await Self.stageTrip(withoutMotionData: [])
+        let sampleIds = try await Self.storedSampleIds(tripId)
+        await fake.set(stationaryIds: Set(sampleIds.prefix(12)))
+
+        await BackgroundClassifier.note(tripId: tripId)
+        await BackgroundClassifier.runPass(reason: "test")
+
+        let types = try await Self.storedSampleTypes(tripId)
+        XCTAssertEqual(types, Array(repeating: ActivityType?.none, count: 13), "nothing may be written for a trip that is stationary as a whole")
+        let trip = try await Self.tripRow(tripId)
+        XCTAssertNil(trip?.classifiedActivityType, "the row must not take its type from the one sample that disagrees")
+        XCTAssertEqual(trip?.uncertainActivityType, true)
+        let line = await BackgroundClassifier.lastLine
+        XCTAssertEqual(line?.hasPrefix("BackgroundClassifier: test pass: typed 0 samples in 0 trips; 1 not a moving type as a whole; "), true, line ?? "no line")
+        let pending = await BackgroundClassifier.pendingTripIds
+        XCTAssertEqual(pending, [], "an answered trip leaves the pending list until the recorder gives it another sample")
+    }
+
+    /// The classifier had no answer for one eligible sample (a model set aside for passes): the rest are
+    /// written and type the row, and the trip stays uncertain, since the combined result is for part of it.
+    func testTripStaysUncertainWhenASampleWasNotAnswered() async throws {
+        let fake = FakeClassifier()
+        await Self.install(fake)
+        let tripId = try await Self.stageTrip(withoutMotionData: [])
+        let sampleIds = try await Self.storedSampleIds(tripId)
+        await fake.set(unansweredIds: [sampleIds[5]])
+
+        await BackgroundClassifier.note(tripId: tripId)
+        await BackgroundClassifier.runPass(reason: "test")
+
+        let types = try await Self.storedSampleTypes(tripId)
+        XCTAssertNil(types[5])
+        XCTAssertEqual(types.compactMap { $0 }.count, 12, "the answered samples are written")
+        let trip = try await Self.tripRow(tripId)
+        XCTAssertEqual(trip?.classifiedActivityType, .walking)
+        XCTAssertEqual(trip?.uncertainActivityType, true, "a combined result that does not cover every eligible sample must not make the trip certain")
+    }
+
+    /// Every sample answered and written as walking, and a combined result whose best match is another
+    /// type: the row is walking and the trip stays uncertain.
+    func testTripStaysUncertainWhenTheCombinedResultIsAnotherType() async throws {
+        let fake = FakeClassifier()
+        await Self.install(fake)
+        let tripId = try await Self.stageTrip(withoutMotionData: [])
+        await fake.set(combined: [.cycling: 0.9, .walking: 0.1])
+
+        await BackgroundClassifier.note(tripId: tripId)
+        await BackgroundClassifier.runPass(reason: "test")
+
+        let trip = try await Self.tripRow(tripId)
+        XCTAssertEqual(trip?.classifiedActivityType, .walking)
+        XCTAssertEqual(trip?.uncertainActivityType, true, "certainty must not come from a best match that is not the row's type")
+    }
+
+    /// A trip a pass left typed and certain, whose combined result then turns stationary: nothing more is
+    /// written for it, and it is made uncertain, since the type on its row is from before.
+    func testCertainTripIsMadeUncertainWhenItStopsBeingAMovingType() async throws {
+        let fake = FakeClassifier()
+        await Self.install(fake)
+        let tripId = try await Self.stageTrip(withoutMotionData: [])
+        let sampleIds = try await Self.storedSampleIds(tripId)
+        await fake.set(stationaryIds: [sampleIds[0]])
+
+        await BackgroundClassifier.note(tripId: tripId)
+        await BackgroundClassifier.runPass(reason: "test")
+        var trip = try await Self.tripRow(tripId)
+        XCTAssertEqual(trip?.classifiedActivityType, .walking)
+        XCTAssertEqual(trip?.uncertainActivityType, false, "staging: the first pass must leave the trip certain")
+
+        await fake.set(stationaryIds: Set(sampleIds.prefix(12)))
+        await BackgroundClassifier.note(tripId: tripId)
+        await BackgroundClassifier.runPass(reason: "test")
+        trip = try await Self.tripRow(tripId)
+        XCTAssertEqual(trip?.classifiedActivityType, .walking, "the row keeps the type it had")
+        XCTAssertEqual(trip?.uncertainActivityType, true, "a trip that has stopped being a moving type must not stay certain")
+        let types = try await Self.storedSampleTypes(tripId)
+        XCTAssertNil(types[0], "and nothing more is written for it")
+        let line = await BackgroundClassifier.lastLine
+        XCTAssertEqual(line?.hasPrefix("BackgroundClassifier: test pass: typed 0 samples in 0 trips; 1 not a moving type as a whole; "), true, line ?? "no line")
+    }
+
+    /// Stationary is the best single match and most of the score is in moving types, which split it
+    /// between them: the trip is typed, and stays uncertain.
+    func testTripWithMostOfItsScoreInMovingTypesIsTyped() async throws {
+        let fake = FakeClassifier()
+        await Self.install(fake)
+        let tripId = try await Self.stageTrip(withoutMotionData: [])
+        await fake.set(combined: [.stationary: 0.4, .car: 0.35, .bus: 0.25])
+
+        await BackgroundClassifier.note(tripId: tripId)
+        await BackgroundClassifier.runPass(reason: "test")
+
+        let types = try await Self.storedSampleTypes(tripId)
+        XCTAssertEqual(types.compactMap { $0 }.count, 13, "the moving results are written")
+        let trip = try await Self.tripRow(tripId)
+        XCTAssertEqual(trip?.classifiedActivityType, .walking)
+        XCTAssertEqual(trip?.uncertainActivityType, true)
+    }
+
+    /// A skipped pass is logged once and not again while it would say the same, until its interval passes.
+    func testRepeatedSkipIsLoggedOnceUntilItsIntervalPasses() async throws {
+        let fake = FakeClassifier()
+        await Self.install(fake, constrained: true)
+        let tripId = try await Self.stageTrip(withoutMotionData: [])
+        await BackgroundClassifier.note(tripId: tripId)
+
+        await BackgroundClassifier.runPass(reason: "test")
+        await BackgroundClassifier.runPass(reason: "test")
+        var logged = await BackgroundClassifier.loggedLineCount
+        XCTAssertEqual(logged, 1, "the second identical skip must not be logged")
+
+        await Self.setSkipRepeatInterval(0)
+        await BackgroundClassifier.runPass(reason: "test")
+        logged = await BackgroundClassifier.loggedLineCount
+        XCTAssertEqual(logged, 2, "once the interval has passed the skip is logged again")
+    }
+
+    // MARK: - What a pass says, and a write that fails (the third look's S3)
+
+    /// A write that fails leaves the trip pending and is counted as that, not as typed samples; after
+    /// three failed passes in a row the trip is let go.
+    func testFailedWriteKeepsTripPendingAndIsCounted() async throws {
+        let fake = FakeClassifier()
+        await Self.install(fake)
+        let tripId = try await Self.stageTrip(withoutMotionData: [])
+        try await Database.pool.write { db in
+            try db.execute(sql: """
+                CREATE TEMP TRIGGER big614_staged_failure BEFORE UPDATE OF classifiedActivityType ON LocomotionSample
+                WHEN OLD.timelineItemId = '\(tripId)' BEGIN SELECT RAISE(ABORT, 'staged failure'); END
+                """)
+        }
+
+        await BackgroundClassifier.note(tripId: tripId)
+        await BackgroundClassifier.runPass(reason: "test")
+        let pending = await BackgroundClassifier.pendingTripIds
+        let line = await BackgroundClassifier.lastLine
+
+        await BackgroundClassifier.runPass(reason: "test")
+        let pendingAfterTwo = await BackgroundClassifier.pendingTripIds
+        await BackgroundClassifier.runPass(reason: "test")
+        let pendingAfterThree = await BackgroundClassifier.pendingTripIds
+
+        try await Database.pool.write { db in try db.execute(sql: "DROP TRIGGER IF EXISTS big614_staged_failure") }
+
+        let types = try await Self.storedSampleTypes(tripId)
+        XCTAssertEqual(types.compactMap { $0 }.count, 0, "the staged failure must have stopped the write")
+        XCTAssertEqual(pending, [tripId], "a trip whose write failed must stay pending")
+        XCTAssertEqual(line?.hasPrefix("BackgroundClassifier: test pass: typed 0 samples in 0 trips; 1 write failed; "), true, line ?? "no line")
+        XCTAssertEqual(pendingAfterTwo, [tripId])
+        XCTAssertEqual(pendingAfterThree, [], "after three failed passes in a row the trip is let go")
+    }
+
+    /// Every pass leaves a line, also when it did nothing: too early, the phone constrained, the app not in
+    /// the background, no answer from the classifier.
+    func testEveryPassSaysWhatItDid() async throws {
+        let fake = FakeClassifier()
+
+        await Self.install(fake)
+        let early = try await Self.stageTrip(withoutMotionData: [0, 1, 2, 3, 4, 5, 6])
+        await BackgroundClassifier.note(tripId: early)
+        await BackgroundClassifier.runPass(reason: "test")
+        var line = await BackgroundClassifier.lastLine
+        XCTAssertEqual(line?.hasPrefix("BackgroundClassifier: test pass: typed 0 samples in 0 trips; 1 too early; "), true, line ?? "no line")
+
+        await Self.install(fake, constrained: true)
+        await BackgroundClassifier.note(tripId: early)
+        await BackgroundClassifier.runPass(reason: "test")
+        line = await BackgroundClassifier.lastLine
+        XCTAssertEqual(line, "BackgroundClassifier: test pass skipped: Low Power Mode is on or the phone is hot")
+
+        await Self.install(fake)
+        await Self.useAppState(.active)
+        await BackgroundClassifier.note(tripId: early)
+        await BackgroundClassifier.runPass(reason: "test")
+        line = await BackgroundClassifier.lastLine
+        XCTAssertEqual(line, "BackgroundClassifier: test pass skipped: the app is not in the background")
+        await Self.useAppState(.background)
+
+        await Self.install(fake)
+        await fake.set(answers: false)
+        let unanswered = try await Self.stageTrip(withoutMotionData: [])
+        await BackgroundClassifier.note(tripId: unanswered)
+        await BackgroundClassifier.runPass(reason: "test")
+        line = await BackgroundClassifier.lastLine
+        XCTAssertEqual(line?.hasPrefix("BackgroundClassifier: test pass: typed 0 samples in 0 trips; 1 with no answer; "), true, line ?? "no line")
+    }
+
+    func testPassLineText() {
+        var tally = BackgroundClassifier.PassTally()
+        tally.typedSamples = 12
+        tally.typedTrips = 1
+        tally.tooEarly = 2
+        tally.budgetReached = true
+        XCTAssertEqual(
+            BackgroundClassifier.line(reason: "recording", tally: tally, milliseconds: 340),
+            "BackgroundClassifier: recording pass: typed 12 samples in 1 trips; 2 too early; budget reached; 340 ms"
+        )
+    }
+
+    // MARK: - The real classifier inside a pass, with a model file that will not load
+
+    /// A model file that is on disk and will not load, met inside the pass's allowance: the model is set
+    /// aside for passes and not for the foreground, the sample gets no answer, and the models below it are
+    /// not asked (so they carry no mark of either kind).
+    func testModelThatWillNotLoadInAPassIsSetAsideForPassesAndEndsTheAnswer() async throws {
+        // far from `remoteCoordinate()`: the other tests' classifies there leave the shared mark on the
+        // wide model below theirs (its file is missing), and this test reads that mark on its own
+        let coordinate = CLLocationCoordinate2D(latitude: 72 + Double.random(in: 0..<5), longitude: 150 + Double.random(in: 0..<10))
+        let sample = Self.sample(at: coordinate)
+        await ActivityClassifier.clearModels()
+
+        let top = ActivityTypesModel(coordinate: coordinate, depth: 2)
+        let below = ActivityTypesModel(coordinate: coordinate, depth: 1)
+        let junk = MLModelCache.modelsDir.appendingPathComponent(top.filename)
+        try FileManager.default.createDirectory(at: junk, withIntermediateDirectories: true)
+        try Data("not a model".utf8).write(to: junk.appendingPathComponent("junk"))
+
+        let results = await BackgroundClassifier.$isPassRunning.withValue(true) {
+            await ActivityClassifier.results(for: sample)
+        }
+        try? FileManager.default.removeItem(at: junk)
+
+        XCTAssertNil(results, "a pass gets no answer for a sample whose first model is set aside")
+        let topForPasses = await MLModelCache.isMarkedUnavailableInBackground(filename: top.filename)
+        XCTAssertTrue(topForPasses, "a file that is there and will not load must be set aside for passes")
+        let topForEveryone = await MLModelCache.isMarkedUnavailable(filename: top.filename)
+        XCTAssertFalse(topForEveryone, "and not for the foreground")
+        let belowForEveryone = await MLModelCache.isMarkedUnavailable(filename: below.filename)
+        XCTAssertFalse(belowForEveryone, "the models below must not have been asked: a missing one that was asked gets the shared mark")
+        let belowForPasses = await MLModelCache.isMarkedUnavailableInBackground(filename: below.filename)
+        XCTAssertFalse(belowForPasses)
+        let passCopies = await MLModelCache.loadedPassModelFilenames
+        XCTAssertFalse(passCopies.contains(top.filename), "nothing that would not load may be kept as a pass's copy")
+
+        try await Self.removeModels(containing: coordinate)
+    }
+
     // MARK: - Stand-ins and staging
 
     private actor FakeClassifier {
@@ -490,10 +735,14 @@ final class BackgroundClassifierTests: XCTestCase {
         private var answers = true
         private var stationaryIds: Set<String> = []
         private var duringClassify: (@Sendable () async -> Void)?
+        private var unansweredIds: Set<String> = []
+        private var combinedOverride: ClassifierResults?
 
         func set(delay: TimeInterval) { self.delay = delay }
         func set(answers: Bool) { self.answers = answers }
         func set(stationaryIds: Set<String>) { self.stationaryIds = stationaryIds }
+        func set(unansweredIds: Set<String>) { self.unansweredIds = unansweredIds }
+        func set(combined scores: [ActivityType: Double]) { self.combinedOverride = Self.results(scores) }
         func set(duringClassify: @escaping @Sendable () async -> Void) { self.duringClassify = duringClassify }
 
         func classify(_ samples: [LocomotionSample], budget: TimeInterval) async -> (combinedResults: ClassifierResults?, perSampleResults: [String: ClassifierResults])? {
@@ -507,7 +756,7 @@ final class BackgroundClassifierTests: XCTestCase {
             let walking = Self.results([.walking: 0.9, .stationary: 0.1])
             let stationary = Self.results([.stationary: 0.9, .walking: 0.1])
             var perSample: [String: ClassifierResults] = [:]
-            for sample in samples {
+            for sample in samples where !unansweredIds.contains(sample.id) {
                 perSample[sample.id] = stationaryIds.contains(sample.id) ? stationary : walking
             }
 
@@ -517,7 +766,7 @@ final class BackgroundClassifierTests: XCTestCase {
                 .walking: 0.9 * (1 - stationaryShare) + 0.1 * stationaryShare,
                 .stationary: 0.1 * (1 - stationaryShare) + 0.9 * stationaryShare
             ])
-            return (combined, perSample)
+            return (combinedOverride ?? combined, perSample)
         }
 
         private static func results(_ scores: [ActivityType: Double]) -> ClassifierResults {
@@ -560,6 +809,12 @@ final class BackgroundClassifierTests: XCTestCase {
         if let realBudget { BackgroundClassifier.passBudget = realBudget }
         if let realSleepWait { BackgroundClassifier.sleepWait = realSleepWait }
         if let realStuckPassAge { BackgroundClassifier.stuckPassAge = realStuckPassAge }
+        BackgroundClassifier.skipRepeatInterval = 3600
+    }
+
+    @TimelineActor
+    private static func setSkipRepeatInterval(_ seconds: TimeInterval) {
+        BackgroundClassifier.skipRepeatInterval = seconds
     }
 
     @MainActor

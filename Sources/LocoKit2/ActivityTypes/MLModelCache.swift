@@ -36,8 +36,8 @@ public enum MLModelCache {
 
     // MARK: - Background marks (BIG-614)
 
-    /// Models that failed inside a background pass: a prediction that timed out there, or a file
-    /// that threw on loading. Kept apart from `unavailableMarks` because a failure in the
+    /// Models that failed inside a background pass: a prediction that timed out or threw there, or a
+    /// file that would not load. Kept apart from `unavailableMarks` because a failure in the
     /// background says little about the foreground (the process may have been suspended in the
     /// middle of a prediction, which reads as a timeout), and a shared mark would have the
     /// foreground skip a good model for an hour and cache lesser results. Only passes read these.
@@ -52,11 +52,30 @@ public enum MLModelCache {
         backgroundUnavailableMarks[filename] = .now
     }
 
-    /// Drops every loaded model whose filename is not in `filenames` (BIG-614,
-    /// `ActivityClassifier.releasePredictorsNotInUse`).
-    static func keepOnly(filenames: Set<String>) {
-        loadedModels = loadedModels.filter { filenames.contains($0.key) }
+    // MARK: - A background pass's own models (BIG-614)
+
+    /// The models background passes have loaded, apart from `loadedModels`. A `ModelPredictor` is
+    /// serial, so a caller handed the instance a hung prediction sits on queues behind it and never
+    /// returns (`ActivityTypesModel.classify`'s limit decides the outcome and does not end the
+    /// call, BIG-1148). With instances of their own, a pass's prediction cannot hold up a classify
+    /// made with the app open, and a pass's failure lets go of a copy the foreground never had.
+    /// The cost is a second loaded copy of the current region's models while a trip is being
+    /// recorded in the background: a pass lets go of the ones for regions the phone has left, and
+    /// all of them go at the move to sleep and when a pass finds the app open or the phone
+    /// constrained.
+    private static var loadedModelsForPasses: [String: ModelPredictor] = [:]
+
+    /// Drops the passes' loaded models whose filenames are not in `filenames`
+    /// (`ActivityClassifier.releasePassPredictorsNotInUse`, `releasePassPredictors`).
+    static func keepOnlyPassModels(filenames: Set<String>) {
+        loadedModelsForPasses = loadedModelsForPasses.filter { filenames.contains($0.key) }
     }
+
+    static func invalidatePassModelFor(filename: String) {
+        loadedModelsForPasses.removeValue(forKey: filename)
+    }
+
+    static var loadedPassModelFilenames: Set<String> { Set(loadedModelsForPasses.keys) }
 
     nonisolated
     public static let modelsDir: URL = {
@@ -66,8 +85,8 @@ public enum MLModelCache {
     }()
 
     @discardableResult
-    public static func predictorFor(filename: String) throws -> ModelPredictor? {
-        if let cached = loadedModels[filename] {
+    public static func predictorFor(filename: String, forBackgroundPass: Bool = false) throws -> ModelPredictor? {
+        if let cached = forBackgroundPass ? loadedModelsForPasses[filename] : loadedModels[filename] {
             return cached
         }
 
@@ -79,8 +98,12 @@ public enum MLModelCache {
             configuration.computeUnits = .cpuOnly
             let newModel = try MLModel(contentsOf: modelURL, configuration: configuration)
             let predictor = ModelPredictor(newModel)
-            loadedModels[filename] = predictor
-            unavailableMarks.removeValue(forKey: filename)
+            if forBackgroundPass {
+                loadedModelsForPasses[filename] = predictor
+            } else {
+                loadedModels[filename] = predictor
+                unavailableMarks.removeValue(forKey: filename)
+            }
             return predictor
 
         } catch let error as MLModelError {
@@ -104,12 +127,18 @@ public enum MLModelCache {
         return modelsDir.appendingPathComponent(filename)
     }
     
+    /// The file has changed or is bad: both copies go, the foreground's and the passes'.
     public static func invalidateModelFor(filename: String) {
         loadedModels.removeValue(forKey: filename)
+        loadedModelsForPasses.removeValue(forKey: filename)
     }
     
     public static func reloadModelFor(filename: String) throws {
         invalidateModelFor(filename: filename)
-        try predictorFor(filename: filename) // a successful load clears the mark; a failed one keeps it
+        // a successful load clears the mark; a failed one keeps it. A rebuilt model is new to
+        // passes too, so their mark goes with it (BIG-614).
+        if try predictorFor(filename: filename) != nil {
+            backgroundUnavailableMarks.removeValue(forKey: filename)
+        }
     }
 }

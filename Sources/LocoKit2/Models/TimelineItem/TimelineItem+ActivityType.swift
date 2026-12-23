@@ -33,8 +33,21 @@ extension TimelineItem {
     /// mode with a fixed tie-break (`Array.mode()`), so once the row holds it, recomputing it from the
     /// same samples gives the same type and writes nothing. (A tied trip typed before the tie-break was
     /// fixed may be retyped once, by the first pass that covers it.)
-    internal mutating func apply(combinedResults: ClassifierResults?, perSampleResults: [String: ClassifierResults]) async {
-        guard let samples else { return }
+    ///
+    /// - Parameter passAnsweredEverySample: nil from the app-open pass. From a background pass
+    ///   (`BackgroundClassifier`), whether the classifier answered for every sample it was handed. A
+    ///   pass writes only some of its results (the moving types) and can be refused an answer for
+    ///   part of a trip, so there the row's type and the combined result can come from different
+    ///   samples. The trip is then uncertain after the write, whatever it was before, unless every
+    ///   sample was answered and the combined best match is the type the row ends up with.
+    /// - Returns: false when the write failed (logged here) or the samples are not loaded; nothing
+    ///   was written then.
+    @discardableResult
+    internal mutating func apply(
+        combinedResults: ClassifierResults?, perSampleResults: [String: ClassifierResults],
+        passAnsweredEverySample: Bool? = nil
+    ) async -> Bool {
+        guard let samples else { return false }
         let trip = self.trip
 
         do {
@@ -61,6 +74,10 @@ extension TimelineItem {
                         try mutableTrip.updateChanges(db) {
                             $0.updateClassifiedActivityType(from: updatedSamples)
                             $0.updateUncertainty(from: combinedResults)
+                            if let passAnsweredEverySample, $0.confirmedActivityType == nil,
+                               !passAnsweredEverySample || combinedResults.bestMatch?.activityType != $0.classifiedActivityType {
+                                $0.uncertainActivityType = true
+                            }
                         }
                         updatedTrip = mutableTrip
                     }
@@ -71,9 +88,11 @@ extension TimelineItem {
 
             self.samples = writtenSamples
             self.trip = writtenTrip
+            return true
 
         } catch {
             Log.error(error, subsystem: .database)
+            return false
         }
     }
 

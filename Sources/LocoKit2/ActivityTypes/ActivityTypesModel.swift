@@ -229,7 +229,8 @@ public struct ActivityTypesModel: FetchableRecord, PersistableRecord, Identifiab
 
         let predictor: ModelPredictor
         do {
-            guard let p = try MLModelCache.predictorFor(filename: filename) else {
+            // a background pass loads and keeps its own copy (BIG-614, `MLModelCache`)
+            guard let p = try MLModelCache.predictorFor(filename: filename, forBackgroundPass: isBackgroundPass) else {
                 // BIG-614: `predictorFor` reads several load errors as "no file". In a background
                 // pass a file that is on disk and would not load is set aside for passes only, with
                 // no rebuild asked for: the foreground finds out for itself whether it is bad.
@@ -302,19 +303,20 @@ public struct ActivityTypesModel: FetchableRecord, PersistableRecord, Identifiab
             case .timedOut where !Task.isCancelled && isBackgroundPass:
                 // BIG-614: in a background pass the mark is for passes only. The process can be
                 // suspended in the middle of a prediction, and when it comes back the 30 seconds
-                // have passed whatever the model did. The loaded model is still let go: if the
-                // prediction really is hung, the next caller must get a fresh copy and not queue
-                // behind it on the same `ModelPredictor`. After a mere suspension that costs the
-                // foreground one reload.
+                // have passed whatever the model did. The passes' copy of the model is let go: if
+                // the prediction really is hung, a later pass must get a fresh copy and not queue
+                // behind it on the same `ModelPredictor`. The foreground has its own copy, which
+                // this does not touch.
                 Log.info("CoreML prediction timed out in a background pass (\(modelFilename)), leaving it to the foreground for an hour", subsystem: .activitytypes)
-                MLModelCache.invalidateModelFor(filename: modelFilename)
+                MLModelCache.invalidatePassModelFor(filename: modelFilename)
                 MLModelCache.markUnavailableInBackground(filename: modelFilename)
                 return nil
             case .failed where isBackgroundPass:
                 // a prediction that threw: in the foreground that is no answer from this model,
                 // and the models below it answer. A pass gives the sample no answer at all (the
                 // lesser one would be cached and served to the foreground), which the mark tells
-                // `ActivityClassifier.results(for:)`.
+                // `ActivityClassifier.results(for:)`. The passes' copy is let go, as for a timeout.
+                MLModelCache.invalidatePassModelFor(filename: modelFilename)
                 MLModelCache.markUnavailableInBackground(filename: modelFilename)
                 return nil
             case .timedOut where !Task.isCancelled:
